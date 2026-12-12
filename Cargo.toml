@@ -1,0 +1,9 @@
+[workspace]
+members = ["lsa-af", "bench"]
+resolver = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"   # lsa-core's worker catches panics in design code (catch_unwind)

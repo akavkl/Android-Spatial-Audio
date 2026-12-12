@@ -1,0 +1,6 @@
+[target.aarch64-linux-android]
+# The linker comes from the pixi environment (CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER, NDK r29 where it lives).
+# Built for the phone's slowest core, the Cortex-A55 (ARMv8.2 with RCpc, LDAPR for acquire loads): the
+# A78 and X1 run the same instructions, and the A55 is the one a mixer thread must fit on. Its in-order
+# scheduling model is what orders the kernels' loads and multiply-adds (docs/design.md, "Efficiency").
+rustflags = ["-C", "target-cpu=cortex-a55"]

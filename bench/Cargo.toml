@@ -1,0 +1,10 @@
+[package]
+name = "lsa-bench"
+version = "0.1.0"
+edition = "2024"
+description = "Render timing and memory of lsa-af on the host and on the phone (run with taskset per CPU type)"
+publish = false
+
+[dependencies]
+lsa-af = { path = "../lsa-af" }
+lsa-core = { path = "/mnt/User_data/Linux-Spatial-Audio/core" }

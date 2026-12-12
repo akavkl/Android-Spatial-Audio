@@ -1,0 +1,25 @@
+[workspace]
+name = "Android_spatial_audio"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+rust = ">=1.98.1,<1.99"
+# lsa-af for the phone: the staticlib the ROM links, and standalone test and bench binaries for adb
+rust-std-aarch64-linux-android = ">=1.98.1,<1.99"
+# libmysofa for standalone (NDK) builds
+cmake = ">=3.28,<5"
+ninja = ">=1.11"
+python = "3.13.*"
+
+[activation.env]
+# Google's NDK is not on conda-forge: Apple_Music_Enhanced's r29, used where it lives, only for the
+# standalone test and bench builds pushed over adb (the ROM links through Soong).
+ANDROID_NDK_HOME = "/mnt/User_data/Apple_Music_Enhanced/.android-sdk/ndk/29.0.14206865"
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "/mnt/User_data/Apple_Music_Enhanced/.android-sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
+# Host builds (the Linux plugin's gates, the host tests) link the system's libmysofa from /usr/lib:
+# the system C compiler links them (conda's linker searches only its own sysroot).
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "/usr/bin/cc"
+# Linux-Spatial-Audio, used where it lives: its core crate (lsa-core) is a path dependency.
+LSA_REPO = "/mnt/User_data/Linux-Spatial-Audio"

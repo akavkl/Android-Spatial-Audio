@@ -1,0 +1,21 @@
+[package]
+name = "lsa-af"
+version = "0.1.0"
+edition = "2024"
+description = "Linux Spatial Audio as AudioFlinger's mixer on Android: the engine audioserver links (staticlib) around lsa-core"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# The renderer, used where it lives (never copied).
+lsa-core = { path = "/mnt/User_data/Linux-Spatial-Audio/core" }
+
+# On the phone: the output pass's rows for 0-12 live outputs only (HAL outputs are 12 channels at most).
+[target.'cfg(target_os = "android")'.dependencies]
+lsa-core = { path = "/mnt/User_data/Linux-Spatial-Audio/core", features = ["out-rows-12"] }
+
+[features]
+# Counts allocator calls made while an audio-thread entry point runs (reported in the status).
+rt-audit = []
