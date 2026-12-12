@@ -152,6 +152,6 @@ By design the engine renders AudioFlinger's mixer threads only; direct, offload,
 
 ## Licences
 
-- This repository has no licence file of its own yet.
-- `lsa-core` is under the Linux Spatial Audio repository's licence.
+- This repository: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (`LICENSE`), the same as Linux Spatial Audio.
+- `lsa-core` is under that licence too, in the Linux Spatial Audio repository.
 - `third_party/libmysofa-1.3.5` carries its own (`LICENSE` in that directory), and ships the MIT KEMAR HRTF set in `share/`.
