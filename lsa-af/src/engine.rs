@@ -18,18 +18,21 @@ use crate::thread::{Params, ThreadShared};
 /// (`Ctx::default_sofa`) when the settings name none.
 pub const LINUX_DEFAULT_SOFA: &str = "/usr/share/libmysofa/default.sofa";
 
-/// Master Objects' objects when it renders the bed on headphones: one per
-/// Android position bit (the two LFE bits stay silent: their own path).
-pub const BED_OBJECTS: usize = 26;
+/// Master Objects' objects when it renders the Ambisonics scene on
+/// headphones: none is ever fed (the scene comes in beside them,
+/// `set_scene_add`), so the fewest there can be.
+pub const SCENE_OBJECTS: usize = 1;
 
 /// What an engine renders.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
-    /// Spatialized beds, in the device's mode: on headphones Master Objects
-    /// (each position an object of the scene, turned with the head, and the
-    /// spatialized Ambisonics added into that scene), else the Master.
+    /// Spatialized beds, in the device's mode: the Master. On headphones its
+    /// per-position filters follow the head (`Config::listener_turns`,
+    /// `Instance::set_listener`).
     SpatialBed = 0,
-    /// Spatialized Ambisonics on speakers and in pass-through: Master Ambisonics.
+    /// Spatialized Ambisonics: Master Ambisonics on speakers and in
+    /// pass-through; on headphones Master Objects with no object fed, whose
+    /// scene the Ambisonics are added into and which turns with the head.
     SpatialAcn = 1,
     /// Beds that are not spatialized: the Master in pass-through.
     PlainBed = 2,
@@ -51,8 +54,8 @@ impl Role {
     /// The sink this role renders with when the spatial roles' mode is `mode`.
     pub fn sink(self, mode: Mode) -> Sink {
         match self {
-            Role::SpatialBed if mode == Mode::Headphones => Sink::Objects,
             Role::SpatialBed | Role::PlainBed => Sink::Master,
+            Role::SpatialAcn if mode == Mode::Headphones => Sink::Objects,
             Role::SpatialAcn | Role::PlainAcn => Sink::Decoder,
         }
     }
@@ -69,9 +72,19 @@ pub fn config_for(ctx: &Ctx, facts: &DeviceFacts, settings: &str, role: Role) ->
     c.read_eq(&ctx.settings_path());
     match role {
         Role::PlainBed | Role::PlainAcn => c.mode = Mode::Passthrough,
-        // The bed's objects stay where the speakers are: no distance effects,
-        // the shortest delay rings.
-        Role::SpatialBed if c.mode == Mode::Headphones => c.object_max_distance = 0.0,
+        // Headphones: the bed's filters follow a tracked head. Without head
+        // tracking nothing turns, and positions that mirror each other are
+        // folded (half the filters; a design of its own, so the engine
+        // changes over when head tracking is switched).
+        Role::SpatialBed if c.mode == Mode::Headphones => {
+            if ctx.control.head_tracked() {
+                c.listener_turns = true;
+            } else {
+                c.mirror_pairs = true;
+            }
+        }
+        // No object is fed: no distance effects, the shortest delay rings.
+        Role::SpatialAcn if c.mode == Mode::Headphones => c.object_max_distance = 0.0,
         _ => {}
     }
     c
@@ -139,7 +152,7 @@ impl Engine {
     pub fn new(ctx: &'static Ctx, thread: &Arc<ThreadShared>, role: Role, mode: Mode, rate: u32, frames: usize) -> Option<Box<Engine>> {
         let sink = role.sink(mode);
         let source = Box::new(LsaSource { role, thread: Arc::downgrade(thread), ctx });
-        let n_obj = if sink == Sink::Objects { BED_OBJECTS } else { objects::MAX_OBJECTS };
+        let n_obj = if sink == Sink::Objects { SCENE_OBJECTS } else { objects::MAX_OBJECTS };
         let mut inst = Instance::with_objects(sink, rate, source, n_obj)?;
         let latency = inst.activate();
         let mut out = vec![0.0f32; N_POS * frames];

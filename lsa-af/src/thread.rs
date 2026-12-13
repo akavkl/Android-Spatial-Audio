@@ -20,12 +20,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lsa_core::config::{DeviceFacts, Mode};
+use lsa_core::design;
 use lsa_core::engine::prefault;
-use lsa_core::geometry::unit;
-use lsa_core::hrtf::ONSET_MARGIN_SAMPLES;
-use lsa_core::objects::Interp;
-use lsa_core::positions::{IS_LFE, N_POS};
-use lsa_core::render::{DenormalGuard, Sink};
+use lsa_core::limiter;
+use lsa_core::positions::N_POS;
+use lsa_core::render::{DenormalGuard, HOLD_S, Sink};
 use lsa_core::rotation::{self, COEFFS};
 use lsa_core::sh::NCH;
 
@@ -54,9 +53,6 @@ const FADE_S: f32 = 0.02;
 /// Frames of a source mixed into the buses at a time (a 64-channel source's
 /// are 8 KB).
 const MIX_FRAMES: usize = 32;
-/// The bed objects glide to new directions (the device's `angles` changed)
-/// over this long (ms).
-const PLACE_RAMP_MS: f64 = 10.0;
 /// An engine whose role had no source for this long is freed.
 pub const GRACE: Duration = Duration::from_secs(30);
 /// Devices one output plays at once (a ring tone on the speaker and a headset).
@@ -65,6 +61,37 @@ const ADDR_WORDS: usize = 8;
 const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 /// `want_at` before a role was ever wanted.
 const NEVER: u64 = u64::MAX;
+/// After the plain bed's engine last had something to do to its input
+/// (positions that fold onto one channel, among those it still remembers; a
+/// peak at the limiters' threshold), plain sources stay on it this long: its
+/// headroom glides back to 1 over GLIDE_S (lsa-core's `render`: 0.5 s), and
+/// its limiter's attenuation decays with an 80 ms time constant (below what
+/// a gain of 1 can show within 1.4 s). After that it gives back what the
+/// direct path makes, to the bit.
+const PLAIN_SETTLE_S: f32 = 2.0;
+
+/// Output channels at most (the HAL's).
+const MAX_OUT: usize = 26;
+
+/// The headphones' bed filters are made again when the head has turned this
+/// far from the rotation they were made for: 0.25 degrees, as 4 sin^2 of
+/// half the angle (`turn_between`). Hearing tells directions about a degree
+/// apart at best; a still head's poses move by hundredths of one, and each
+/// new rotation costs every playing position two filters and one call
+/// rendered twice.
+const LISTENER_STEP: f64 = 1.904e-5;
+
+/// How far apart two rotations are: 4 sin^2 of half the angle between them
+/// (3 less the trace of one's transpose times the other).
+fn turn_between(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> f64 {
+    let mut trace = 0.0;
+    for i in 0..3 {
+        for j in 0..3 {
+            trace += a[i][j] * b[i][j];
+        }
+    }
+    3.0 - trace
+}
 
 /// What the manager computes for the mixer thread (published by pointer
 /// swap; read once per render).
@@ -81,14 +108,28 @@ pub struct Params {
     /// The output's channels: channel c plays core position `out_pos[c]`.
     pub out_n: usize,
     pub out_pos: [u8; 26],
-    /// Android position bit k is core position `obj_pos[k]`.
-    pub obj_pos: [u8; 26],
-    /// Where each Android position is heard (unit vectors, the core's frame;
-    /// the device's `angles` setting).
-    pub dirs: [[f64; 3]; 26],
-    /// Samples the headphones' LFE path waits, to stay with the bed objects
-    /// (the filters' onset margin and the objects' interpolator).
-    pub lfe_delay: usize,
+    /// The plain bed's pass-through as numbers, when it is nothing but gains
+    /// (`pan_ok`: no filters, no delays, no bass management, no per-speaker
+    /// EQ): `pan[i][c]` is the gain of core position i on output channel c,
+    /// `pan_e[i][c]` the energy the renderer's headroom counts for it. A
+    /// plain source then needs no engine while the headroom has nothing to
+    /// take and the limiters nothing to limit (`render_in`).
+    pub pan_ok: bool,
+    pub pan: [[f32; MAX_OUT]; N_POS],
+    pub pan_e: [[f32; MAX_OUT]; N_POS],
+    /// The pass-through takes no headroom whatever folds (a hidden test setting).
+    pub pan_no_headroom: bool,
+    /// The core positions that play 1:1 on the output: a gain of exactly 1 on
+    /// their own channel, nothing on the others (the device's own positions,
+    /// unless its LFE has a level). A source of such channels alone is added
+    /// from its frames as they are.
+    pub direct: u64,
+    /// The output channel of each core position the device has (255: none).
+    pub out_of: [u8; N_POS],
+    /// The core positions the device has: the only engine outputs read back.
+    pub out_set: u64,
+    /// The limiters' threshold: below it their gain is exactly 1.
+    pub limit: f32,
 }
 
 struct Source {
@@ -123,9 +164,6 @@ struct Buses {
     bed: [Vec<f32>; 2],
     acn: [Vec<f32>; 2],
     silent: Vec<f32>,
-    /// The headphones' LFE path: two rings of `lfe_len` (a power of two).
-    lfe: Vec<f32>,
-    lfe_len: usize,
 }
 
 impl Buses {
@@ -135,15 +173,7 @@ impl Buses {
             prefault(&mut v);
             v
         };
-        // The longest LFE delay is the onset margin plus the interpolator at 192 kHz (well below 4096).
-        let lfe_len = (cap + 4096).next_power_of_two();
-        Box::new(Buses {
-            bed: [v(N_POS * cap), v(N_POS * cap)],
-            acn: [v(NCH * cap), v(NCH * cap)],
-            silent: v(cap),
-            lfe: v(2 * lfe_len),
-            lfe_len,
-        })
+        Box::new(Buses { bed: [v(N_POS * cap), v(N_POS * cap)], acn: [v(NCH * cap), v(NCH * cap)], silent: v(cap) })
     }
 }
 
@@ -159,16 +189,29 @@ struct Rt {
     w: [f32; MAX_SOURCES],
     epoch: [u32; MAX_SOURCES],
     pose_seq: u32,
+    /// The head pose's rotation: stage directions into the head's frame.
     rot: [[f64; 3]; 3],
-    /// The scene's rotation for the head pose: the last call's end and this call's.
+    /// The rotation the bed's filters were last asked for (`LISTENER_STEP`).
+    bed_rot: [[f64; 3]; 3],
+    /// The Ambisonics scene's rotation on headphones: the last call's end
+    /// and this call's, and the rotation `m_to` was made for.
     m_from: [f64; COEFFS],
     m_to: [f64; COEFFS],
-    commit: f32,
-    /// The bed engine (address) and the parameters (serial) its objects were placed for.
-    placed: (usize, u32),
-    lfe_at: usize,
-    lfe_quiet: usize,
-    lfe_delay: usize,
+    m_rot: [[f64; 3]; 3],
+    /// The scene's engine (address) and the parameters (serial) its turn was set for.
+    scene_for: (usize, u32),
+    /// `frames` until which plain sources go through the plain bed's engine
+    /// (`PLAIN_SETTLE_S` after it last had something to do).
+    plain_engine_until: u64,
+    /// The positions plain sources fed within the last HOLD_S (as long as
+    /// the renderer's headroom counts an input after it carried signal),
+    /// when each was fed last (`frames`), and whether the headroom would be
+    /// exactly 1 for them with every output made of one term (`pan_key`: for
+    /// which positions and parameters that was worked out).
+    plain_recent: u64,
+    plain_seen: [u64; N_POS],
+    pan_key: (u64, u32),
+    pan_unity: bool,
 }
 
 /// What the manager frees once the mixer thread no longer reads it.
@@ -232,6 +275,9 @@ pub struct ThreadShared {
     pub dead: AtomicBool,
     standby: AtomicBool,
     latency: AtomicU32,
+    /// The last call added the plain bed's sources straight into the output
+    /// (status, tests).
+    direct: AtomicBool,
     pub mgr: Mutex<Mgr>,
 }
 
@@ -268,11 +314,14 @@ impl ThreadShared {
                 rot: IDENTITY,
                 m_from: [0.0; COEFFS],
                 m_to: [0.0; COEFFS],
-                commit: 0.0,
-                placed: (0, 0),
-                lfe_at: 0,
-                lfe_quiet: usize::MAX / 2,
-                lfe_delay: 0,
+                bed_rot: IDENTITY,
+                m_rot: IDENTITY,
+                scene_for: (0, 0),
+                plain_engine_until: 0,
+                plain_recent: 0,
+                plain_seen: [0; N_POS],
+                pan_key: (u64::MAX, u32::MAX),
+                pan_unity: false,
             }),
             want_at: std::array::from_fn(|_| AtomicU64::new(NEVER)),
             need: AtomicU32::new(0),
@@ -289,6 +338,7 @@ impl ThreadShared {
             dead: AtomicBool::new(false),
             standby: AtomicBool::new(true),
             latency: AtomicU32::new(0),
+            direct: AtomicBool::new(false),
             mgr: Mutex::new(Mgr { dev_seq: 0, config_seq: 0, epoch: 0, devices: Devices::default(), last_frames: 0, progress: Instant::now() }),
         });
         {
@@ -479,15 +529,20 @@ impl ThreadShared {
         let spatial_ok = ctl.level() != control::LEVEL_NONE && ctl.device_mode(p.device_type).is_some();
         let stereo = ctl.stereo();
         let step = 1.0 / (FADE_S * p.rate.max(1) as f32);
+        let total = self.frames.load(Relaxed);
         let mut used = [Used::default(); 2];
+
+        // The sources that play this call (their flag is taken), and each
+        // one's weight at the call's start and end.
+        let mut playing = [(0u8, 0.0f32, 0.0f32); MAX_SOURCES];
+        let mut n_playing = 0;
         for (k, s) in self.sources.iter().enumerate() {
             if s.state.load(SeqCst) != LIVE || !s.active.swap(false, Relaxed) {
                 continue;
             }
             let lay = unsafe { *s.layout.get() };
-            let x = s.buf.load(Relaxed) as *const f32;
             let ch = lay.channels();
-            if x.is_null() || s.len.load(Relaxed) < n * ch {
+            if s.buf.load(Relaxed).is_null() || s.len.load(Relaxed) < n * ch {
                 continue;
             }
             let is_acn = matches!(lay, Layout::Acn { .. });
@@ -508,10 +563,104 @@ impl ThreadShared {
                 w0
             };
             rt.w[k] = w1;
+            playing[n_playing] = (k as u8, w0, w1);
+            n_playing += 1;
+        }
+
+        // The plain bed without its engine. Where the pass-through is
+        // nothing but gains (`pan_ok`), the engine gives back each bus times
+        // its gain while its headroom is exactly 1 and its limiters are at
+        // rest: after a pass over its inputs, one over its outputs, and all
+        // of its code and state brought back into the caches every cycle
+        // (measured on the phone: that, not the arithmetic, is what a mono
+        // track cost over stock). So while every output channel is made of
+        // one position (nothing folds, the headroom is 1: a stereo track on
+        // a stereo device, a mono track alone), the sources' peaks times
+        // their gains stay below the limiters' threshold, and the engine has
+        // had nothing to do for `PLAIN_SETTLE_S`, the plain sources are
+        // added into the output here, with the same arithmetic: one whose
+        // channels all play 1:1 from its frames as they are, any other from
+        // the buses times the gains. One source that folds or one peak, and
+        // they all go through the engine again from that call on, as before.
+        // `clean`: nothing for the engine to do this call; `direct`: nor lately.
+        let mut clean = true;
+        let mut plain_bed = false;
+        let mut peaks = 0.0f32;
+        let mut fed = 0u64;
+        for &(k, w0, w1) in &playing[..n_playing] {
+            let s = &self.sources[k as usize];
+            let Layout::Positional { channels, pos } = (unsafe { *s.layout.get() }) else { continue };
+            let set = pos[..channels].iter().fold(0u64, |m, &o| m | 1 << o);
+            let plain = w0 == 0.0 && w1 == 0.0;
+            if w0 == 1.0 && w1 == 1.0 {
+                continue;
+            }
+            plain_bed = true;
+            fed |= set;
+            if !plain || !p.pan_ok {
+                clean = false;
+            }
+            if clean {
+                // The most its samples can add to one output channel.
+                let reach = if set & !p.direct == 0 {
+                    1.0
+                } else {
+                    (0..p.out_n).map(|c| pos[..channels].iter().map(|&o| p.pan[o as usize][c].abs()).sum::<f32>()).fold(0.0, f32::max)
+                };
+                peaks += reach * unsafe { peak(s.buf.load(Relaxed), n * channels) };
+                // (a sample that is not finite is no number below the threshold)
+                if !(peaks <= p.limit) {
+                    clean = false;
+                }
+            }
+        }
+        // The headroom: what the renderer would take for the positions it
+        // counts (an input fed within HOLD_S: its own rule, a silent call
+        // counted as signal).
+        let hold = (HOLD_S * p.rate as f32) as u64;
+        let mut m = rt.plain_recent & !fed;
+        while m != 0 {
+            let o = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if total.saturating_sub(rt.plain_seen[o]) >= hold {
+                rt.plain_recent &= !(1 << o);
+            }
+        }
+        let mut m = fed;
+        while m != 0 {
+            let o = m.trailing_zeros() as usize;
+            m &= m - 1;
+            rt.plain_seen[o] = total;
+        }
+        rt.plain_recent |= fed;
+        if rt.pan_key != (rt.plain_recent, p.serial) {
+            rt.pan_key = (rt.plain_recent, p.serial);
+            rt.pan_unity = p.pan_ok && pan_unity(p, rt.plain_recent);
+        }
+        if plain_bed && !rt.pan_unity {
+            clean = false;
+        }
+        if plain_bed && !clean {
+            rt.plain_engine_until = total + n as u64 + (PLAIN_SETTLE_S * p.rate as f32) as u64;
+        }
+        let direct = clean && total >= rt.plain_engine_until;
+        self.direct.store(direct && plain_bed, Relaxed);
+
+        for &(k, w0, w1) in &playing[..n_playing] {
+            let k = k as usize;
+            let s = &self.sources[k];
+            let lay = unsafe { *s.layout.get() };
+            let x = s.buf.load(Relaxed) as *const f32;
+            let ch = lay.channels();
+            let is_acn = matches!(lay, Layout::Acn { .. });
             let (cs, off): (usize, &[u8]) = match &lay {
                 Layout::Positional { channels, pos } => (*channels, &pos[..*channels]),
                 Layout::Acn { channels } => ((*channels).min(NCH), &[]),
             };
+            if direct && !is_acn && w0 == 0.0 && w1 == 0.0 && off.iter().all(|&o| p.direct >> o & 1 != 0) {
+                unsafe { add_direct(x, off, &p.out_of, n, out, stride) };
+                continue;
+            }
             // Which buses it reaches: spatial at weight 1, plain at 0, both while it fades.
             let reach = [w0 != 0.0 || w1 != 0.0, w0 != 1.0 || w1 != 1.0];
             // Per reached bus: its rows for the source's channels, and which hold nothing of this call yet.
@@ -568,103 +717,88 @@ impl ThreadShared {
             }
         }
 
-        // Headphones: the spatial bed's LFE channels go to both ears through
-        // the plain bed (its pass-through puts them on the front pair at -6
-        // dB each, as Linux's headphones do), late by the bed objects' delay.
-        let lfe = [p.obj_pos[3] as usize, p.obj_pos[23] as usize];
-        let lfe_mask = (1u64 << lfe[0]) | (1u64 << lfe[1]);
-        if headphones {
-            let delay = p.lfe_delay.min(b.lfe_len - cap);
-            if delay != rt.lfe_delay {
-                b.lfe.fill(0.0);
-                rt.lfe_delay = delay;
-            }
-            let has = used[0].bed & lfe_mask != 0;
-            if has || rt.lfe_quiet < delay {
-                let len = b.lfe_len;
-                let (sp_bed, pl_bed) = b.bed.split_at_mut(1);
-                for (j, &o) in lfe.iter().enumerate() {
-                    let src = (used[0].bed >> o & 1 != 0).then(|| &sp_bed[0][o * cap..o * cap + n]);
-                    let ring = &mut b.lfe[j * len..(j + 1) * len];
-                    let dst = &mut pl_bed[0][o * cap..o * cap + n];
-                    if used[1].bed >> o & 1 == 0 {
-                        dst.fill(0.0);
+        // Without its engine: the plain bed's buses times the pass-through's
+        // gains (each output channel has one term: `pan_unity`), as the
+        // engine would hand them back.
+        if direct && used[1].bed != 0 {
+            let mut m = used[1].bed;
+            while m != 0 {
+                let o = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let bus = &b.bed[1][o * cap..o * cap + n];
+                if stride == 2 && p.out_n == 2 {
+                    // A stereo output: both channels of a frame in one pass
+                    // (the same products and sums; a channel the position
+                    // does not reach gets a zero added).
+                    let (g0, g1) = (p.pan[o][0], p.pan[o][1]);
+                    let frames = unsafe { std::slice::from_raw_parts_mut(out, 2 * n) };
+                    for (f, &v) in frames.chunks_exact_mut(2).zip(bus) {
+                        f[0] += g0 * v;
+                        f[1] += g1 * v;
                     }
-                    for t in 0..n {
-                        let wi = (rt.lfe_at + t) & (len - 1);
-                        ring[wi] = src.map_or(0.0, |s| s[t]);
-                        dst[t] += ring[(rt.lfe_at + t + len - delay) & (len - 1)];
-                    }
-                    used[1].bed |= 1 << o;
+                    continue;
                 }
-                rt.lfe_at = (rt.lfe_at + n) & (len - 1);
-                rt.lfe_quiet = if has { 0 } else { rt.lfe_quiet.saturating_add(n) };
+                for c in 0..p.out_n {
+                    let g = p.pan[o][c];
+                    if g != 0.0 {
+                        for (t, v) in bus.iter().enumerate() {
+                            unsafe { *out.add(t * stride + c) += g * *v };
+                        }
+                    }
+                }
             }
+            used[1].bed = 0;
         }
 
-        // Head tracking (headphones): the bed's objects stay at the
-        // speakers' directions (placed once: they cost no direction gains
-        // after), and the core turns the whole scene, bed and Ambisonics
-        // bus together, from the last pose's rotation to this one's.
-        let sb = self.engines[Role::SpatialBed.index()].load(SeqCst);
-        let sb_ok = !sb.is_null() && unsafe { (*sb).fits(Role::SpatialBed, p, n) } && unsafe { (*sb).sink } == Sink::Objects;
-        if headphones && sb_ok {
-            let e = unsafe { &mut *sb };
+        // Head tracking (headphones): the pose's rotation takes stage
+        // directions into the head's frame. The bed's per-position filters
+        // follow it in the core (`Instance::set_listener`, below); the
+        // Ambisonics scene, if one plays, is turned by it from the last
+        // call's rotation to this one's.
+        if headphones {
             let ht = ctl.head_tracking_mode();
-            let mut turned = false;
             if ht == control::HT_RELATIVE_WORLD || ht == control::HT_RELATIVE_SCREEN {
                 if let Some((seq, pose)) = ctl.pose()
                     && seq != rt.pose_seq
                 {
                     rt.pose_seq = seq;
                     if let Some(r) = pose::head_rotation(&pose) {
-                        turned = r != rt.rot;
                         rt.rot = r;
                     }
                 }
             } else if rt.rot != IDENTITY {
                 rt.rot = IDENTITY;
                 rt.pose_seq = u32::MAX;
-                turned = true;
             }
-            let key = (sb as usize, p.serial);
-            let place = rt.placed != key;
-            if place {
-                rt.placed = key;
-                rt.commit += 1.0;
-                if let Some(o) = e.inst.objects_mut() {
-                    for k in 0..engine::BED_OBJECTS {
-                        if IS_LFE[p.obj_pos[k] as usize] {
-                            continue;
-                        }
-                        let d = p.dirs[k];
-                        o.commit_values(k, rt.commit, [-d[1], d[2], -d[0], 1.0, PLACE_RAMP_MS, 0.0]);
-                    }
-                    o.commits_done();
+            let sa = self.engines[Role::SpatialAcn.index()].load(SeqCst);
+            if !sa.is_null() && unsafe { (*sa).fits(Role::SpatialAcn, p, n) } && unsafe { (*sa).sink } == Sink::Objects {
+                let e = unsafe { &mut *sa };
+                let turned = rt.m_rot != rt.rot;
+                if turned {
+                    rt.m_rot = rt.rot;
+                    rotation::matrix(&rt.rot, &mut rt.m_to);
                 }
-            }
-            if turned {
-                rotation::matrix(&rt.rot, &mut rt.m_to);
-            }
-            // The scene's turn: a new target, a new engine, or the last call's turn has arrived.
-            if let Some(t) = e.inst.scene_turn_mut()
-                && (place || turned || t.moving())
-            {
-                t.set(&rt.m_from, &rt.m_to);
+                let key = (sa as usize, p.serial);
+                let new = rt.scene_for != key;
+                rt.scene_for = key;
+                // The scene's turn: a new target, a new engine, or the last call's turn has arrived.
+                if let Some(t) = e.inst.scene_turn_mut()
+                    && (new || turned || t.moving())
+                {
+                    t.set(&rt.m_from, &rt.m_to);
+                }
             }
         }
         rt.m_from = rt.m_to;
 
         // The engines.
-        let total = self.frames.load(Relaxed);
         let idle_max = (IDLE_S * p.rate as f32) as usize;
         let mut need = 0u32;
         let mut latency = 0u32;
         for role in ROLES {
             let (path, fed) = match role {
-                Role::SpatialBed if headphones => (0, used[0].bed & !lfe_mask != 0 || used[0].acn > 0),
                 Role::SpatialBed => (0, used[0].bed != 0),
-                Role::SpatialAcn => (0, !headphones && used[0].acn > 0),
+                Role::SpatialAcn => (0, used[0].acn > 0),
                 Role::PlainBed => (1, used[1].bed != 0),
                 Role::PlainAcn => (1, used[1].acn > 0),
             };
@@ -690,9 +824,20 @@ impl ThreadShared {
             }
             let silent = b.silent.as_ptr();
             let mut ins = [silent; 64];
+            // The inputs written this call: the engine reads no other (`set_live_inputs`).
             match e.sink {
                 Sink::Master => {
+                    if role == Role::SpatialBed && headphones {
+                        // The bed's filters follow the head, a step at a time:
+                        // a head tracker's poses never stand still, and
+                        // every new rotation is a new set of filters.
+                        if rt.rot == IDENTITY || turn_between(&rt.rot, &rt.bed_rot) > LISTENER_STEP {
+                            rt.bed_rot = rt.rot;
+                        }
+                        e.inst.set_listener(&rt.bed_rot);
+                    }
                     let mut m = used[path].bed;
+                    e.inst.set_live_inputs(m);
                     while m != 0 {
                         let o = m.trailing_zeros() as usize;
                         m &= m - 1;
@@ -700,17 +845,13 @@ impl ThreadShared {
                     }
                 }
                 Sink::Decoder => {
+                    e.inst.set_live_inputs((1u64 << used[path].acn.min(63)) - 1 | ((used[path].acn >= 64) as u64) << 63);
                     for (c, i) in ins.iter_mut().enumerate().take(used[path].acn) {
                         *i = b.acn[path][c * cap..].as_ptr();
                     }
                 }
                 Sink::Objects => {
-                    for (k, i) in ins.iter_mut().enumerate().take(engine::BED_OBJECTS) {
-                        let o = p.obj_pos[k] as usize;
-                        if !IS_LFE[o] && used[0].bed >> o & 1 != 0 {
-                            *i = b.bed[0][o * cap..].as_ptr();
-                        }
-                    }
+                    // No object is fed: the Ambisonics go into the scene beside them.
                     let mut add = [ptr::null::<f32>(); NCH];
                     for (c, a) in add.iter_mut().enumerate().take(used[0].acn) {
                         *a = b.acn[0][c * cap..].as_ptr();
@@ -722,6 +863,8 @@ impl ThreadShared {
             for (o, q) in outs.iter_mut().enumerate() {
                 *q = unsafe { e.out.as_mut_ptr().add(o * e.frames) };
             }
+            // Only the device's positions are read back, below.
+            e.inst.set_outputs_read(p.out_set);
             e.inst.begin(p.serial as f32);
             let (_, lat) = unsafe { e.inst.render(&ins[..e.n_in], &outs, n) };
             e.latency = lat;
@@ -810,9 +953,7 @@ impl ThreadShared {
     fn held_roles(&self, p: &Params) -> u32 {
         let ctl = &self.ctx.control;
         let spatial_now = ctl.level() != control::LEVEL_NONE && ctl.device_mode(p.device_type).is_some();
-        let headphones = p.mode == Mode::Headphones;
         let stereo = ctl.stereo();
-        let lfe = [p.obj_pos[3], p.obj_pos[23]];
         let mut held = 0u32;
         for s in &self.sources {
             if s.state.load(SeqCst) != LIVE {
@@ -825,19 +966,10 @@ impl ThreadShared {
             let role = match (acn, spatial) {
                 (false, true) => Role::SpatialBed,
                 (false, false) => Role::PlainBed,
-                (true, true) if headphones => Role::SpatialBed,
                 (true, true) => Role::SpatialAcn,
                 (true, false) => Role::PlainAcn,
             };
             held |= 1 << role.index();
-            // Headphones: a spatial bed's LFE plays through the plain bed.
-            if let Layout::Positional { channels, pos } = lay
-                && spatial
-                && headphones
-                && pos[..channels].iter().any(|o| lfe.contains(o))
-            {
-                held |= 1 << Role::PlainBed.index();
-            }
         }
         held
     }
@@ -872,12 +1004,40 @@ impl ThreadShared {
             fixed_quantum: true,
         };
         let cfg = engine::config_for(ctx, &facts, &ctx.settings(), Role::SpatialBed);
+        let facts_plain = facts.clone();
         *lock(&self.facts) = Arc::new(facts);
-        let obj_pos: [u8; 26] = std::array::from_fn(|k| layout::core_position(k) as u8);
-        let dirs = std::array::from_fn(|k| {
-            let (az, el) = cfg.angles[obj_pos[k] as usize];
-            unit(az, el)
+        // The plain bed's pass-through as numbers (`Params::pan`), when it is nothing but gains.
+        let plain = engine::config_for(ctx, &facts_plain, &ctx.settings(), Role::PlainBed);
+        let gains_only = plain.eq.is_none() && plain.crossover.iter().all(Option::is_none) && plain.test_fir.is_empty();
+        let pass = design::get(design::Kind::Master, &plain, rate, false).ok().filter(|d| {
+            gains_only
+                && d.fir.is_none()
+                && d.feeds.is_none()
+                && d.bass.is_none()
+                && !d.sum_diff
+                && !d.pending
+                && d.gain_delay == 0
+                && d.comp.delay.iter().all(|&x| x == 0)
         });
+        let mut out_of = [255u8; N_POS];
+        for (c, &o) in out_pos[..out_n].iter().enumerate() {
+            out_of[o as usize] = c as u8;
+        }
+        let (mut pan, mut pan_e) = ([[0.0f32; MAX_OUT]; N_POS], [[0.0f32; MAX_OUT]; N_POS]);
+        let mut direct = 0u64;
+        if let Some(d) = &pass {
+            let n_in = design::Kind::Master.n_in();
+            for i in 0..N_POS {
+                for (c, &o) in out_pos[..out_n].iter().enumerate() {
+                    pan[i][c] = d.gains[o as usize * n_in + i];
+                    pan_e[i][c] = d.energy[o as usize * n_in + i];
+                }
+                let own = out_of[i] as usize;
+                if (0..out_n).all(|c| pan[i][c] == if c == own { 1.0 } else { 0.0 }) && own < out_n {
+                    direct |= 1 << i;
+                }
+            }
+        }
         let p = Box::new(Params {
             serial,
             rate,
@@ -885,9 +1045,14 @@ impl ThreadShared {
             device_type: ty,
             out_n,
             out_pos,
-            obj_pos,
-            dirs,
-            lfe_delay: ONSET_MARGIN_SAMPLES as usize + Interp::shared(rate as f64).half,
+            pan_ok: pass.is_some(),
+            pan,
+            pan_e,
+            pan_no_headroom: pass.as_ref().is_some_and(|d| d.no_headroom),
+            direct,
+            out_of,
+            out_set: out_pos[..out_n].iter().fold(0, |m, &o| m | 1 << o),
+            limit: 10f32.powf(limiter::THRESHOLD_DB / 20.0),
         });
         let old = self.params.swap(Box::into_raw(p), SeqCst);
         if !old.is_null() {
@@ -967,6 +1132,11 @@ impl ThreadShared {
     pub fn engine_sink(&self, role: Role) -> Option<Sink> {
         let e = self.engines[role.index()].load(SeqCst);
         (!e.is_null()).then(|| unsafe { (*e).sink })
+    }
+
+    /// Whether the last call played the plain bed's sources without its engine.
+    pub fn plain_direct(&self) -> bool {
+        self.direct.load(Relaxed)
     }
 
     pub fn params_mode(&self) -> Option<Mode> {
@@ -1059,6 +1229,62 @@ unsafe fn spread(x: *const f32, ch: usize, len: usize, rows: &[*mut f32], t0: us
                 let v = *x.add(f * ch + c);
                 *row.add(t0 + f) = if first >> c & 1 != 0 { v } else { *row.add(t0 + f) + v };
             }
+        }
+    }
+}
+
+/// The largest magnitude among `len` samples. One that is not finite gives
+/// infinity or NaN (their bits lie above every finite magnitude's).
+///
+/// # Safety
+/// `x` is valid for `len` samples.
+unsafe fn peak(x: *const f32, len: usize) -> f32 {
+    let x = unsafe { std::slice::from_raw_parts(x, len) };
+    f32::from_bits(x.iter().fold(0u32, |m, v| m.max(v.to_bits() & 0x7fff_ffff)))
+}
+
+/// Whether the plain bed's engine would leave the positions `recent`
+/// exactly as its gains make them: every output channel made of one of them
+/// at most (the engine's sum then has one term), and no headroom taken (the
+/// renderer's rule: the energies of the inputs that carried signal lately,
+/// summed per output, above 1).
+fn pan_unity(p: &Params, recent: u64) -> bool {
+    for c in 0..p.out_n {
+        let (mut terms, mut energy) = (0, 0.0f32);
+        let mut m = recent;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            terms += usize::from(p.pan[i][c] != 0.0);
+            energy += p.pan_e[i][c];
+        }
+        if terms > 1 || (energy > 1.0 && !p.pan_no_headroom) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A source's frames added into the output's, each channel on the output
+/// channel of its position (`out_of`): no gain, no bus, no engine.
+///
+/// # Safety
+/// `x` is valid for `n` frames of `pos.len()` samples, `out` for `n` frames
+/// of `stride`; every position of `pos` has an output channel below `stride`.
+unsafe fn add_direct(x: *const f32, pos: &[u8], out_of: &[u8; N_POS], n: usize, out: *mut f32, stride: usize) {
+    let ch = pos.len();
+    if ch == stride && pos.iter().enumerate().all(|(j, &o)| out_of[o as usize] as usize == j) {
+        // the same frames: one run of samples
+        let (x, out) = unsafe { (std::slice::from_raw_parts(x, n * ch), std::slice::from_raw_parts_mut(out, n * ch)) };
+        for (o, v) in out.iter_mut().zip(x) {
+            *o += *v;
+        }
+        return;
+    }
+    for (j, &o) in pos.iter().enumerate() {
+        let c = out_of[o as usize] as usize;
+        for t in 0..n {
+            unsafe { *out.add(t * stride + c) += *x.add(t * ch + j) };
         }
     }
 }

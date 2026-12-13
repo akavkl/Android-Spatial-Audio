@@ -1,4 +1,4 @@
-//! Head poses into the scene (headphones only: speakers are fixed in the room).
+//! Head poses into the renderer (headphones only: speakers are fixed in the room).
 //!
 //! Android's head-to-stage pose maps stage coordinates into the head's
 //! (`p_head = R(r)·s + t`, `libheadtracking`'s Pose3f), in Android's frame:
@@ -7,9 +7,10 @@
 //! core's, a proper rotation, so C·R(r)·Cᵀ = R(C·r) with C·r = (r_y, -r_x, r_z).
 //! The translation is ignored (always zero from IMU-only head trackers).
 //!
-//! The rotation turns the whole scene in the core (`lsa_core::rotation::Turn`,
-//! `Instance::scene_turn_mut`): the bed's objects stay at the speakers'
-//! directions.
+//! The rotation takes stage directions into the head's frame. The bed's
+//! per-position filters follow it (`lsa_core::render::Instance::set_listener`),
+//! and it turns the Ambisonics scene (`lsa_core::rotation::Turn`,
+//! `Instance::scene_turn_mut`).
 
 use lsa_core::geometry::{Vec3, unit};
 use lsa_core::rotation;

@@ -5,8 +5,9 @@
 //!   write is a few atomic stores; nothing allocates or locks.
 //! - Readers: `lsa_render` on the mixer threads, once per call.
 //! - `generation` counts every change a design depends on (level, a device's
-//!   framework mode, settings). Each engine passes it to lsa-core as its
-//!   serial, so a change wakes the engine's worker at once.
+//!   framework mode, settings, whether the head is tracked). Each engine
+//!   passes it to lsa-core as its serial, so a change wakes the engine's
+//!   worker at once.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering, fence};
 
@@ -56,6 +57,11 @@ impl Default for Control {
     }
 }
 
+/// A head-tracking mode in which poses are followed.
+fn tracked(mode: i32) -> bool {
+    mode == HT_RELATIVE_WORLD || mode == HT_RELATIVE_SCREEN
+}
+
 impl Control {
     pub fn generation(&self) -> u32 {
         self.generation.load(Ordering::Acquire)
@@ -79,8 +85,19 @@ impl Control {
         self.ht_mode.load(Ordering::Relaxed)
     }
 
+    /// Whether the head is tracked: the headphones' bed is then built to
+    /// follow it (`engine::config_for`).
+    pub fn head_tracked(&self) -> bool {
+        tracked(self.head_tracking_mode())
+    }
+
+    /// The bed's design depends on whether the head is tracked, not on which
+    /// of the tracked modes it is.
     pub fn set_head_tracking_mode(&self, mode: i32) {
-        self.ht_mode.store(mode, Ordering::Release);
+        let before = self.ht_mode.swap(mode, Ordering::AcqRel);
+        if tracked(before) != tracked(mode) {
+            self.bump();
+        }
     }
 
     pub fn stereo(&self) -> bool {

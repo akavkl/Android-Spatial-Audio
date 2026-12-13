@@ -1,0 +1,10 @@
+[package]
+name = "lsa-tables"
+version = "0.1.0"
+edition = "2024"
+description = "The HRTF tables of a SOFA file as the phone's renderer keeps them on disk, written on the build host for the ROM image"
+publish = false
+
+[dependencies]
+# The renderer, used where it lives (never copied): the tables are its own, under its own key.
+lsa-core = { path = "/mnt/User_data/Linux-Spatial-Audio/core" }

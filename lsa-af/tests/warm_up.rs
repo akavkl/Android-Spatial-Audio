@@ -1,6 +1,7 @@
 //! At init (with the manager, as in audioserver) the HRTF set the settings
-//! name and its headphone filters at 48 kHz are built into the caches, so
-//! the first headphone engine plays its final design at once.
+//! name and its bank at 48 kHz (what the headphones' filters are made of as
+//! the head turns) are built into the caches, so the first headphone engine
+//! plays its final design at once.
 
 use std::time::{Duration, Instant};
 
@@ -12,9 +13,10 @@ fn init_warms_the_hrtf_caches() {
     std::fs::create_dir_all(&dir).unwrap();
     lsa_af::ctx::init(dir, sofa.clone());
     let t0 = Instant::now();
-    while lsa_core::hrtf::headphone_sh_if_cached(&sofa, 48000).is_none() {
-        assert!(t0.elapsed() < Duration::from_secs(600), "the headphone filters were not built");
+    // (Neither waits for the warm-up thread: while it holds a cache, that one is "not there".
+    // With tables beside the SOFA file, as an image ships them, both are read, not built.)
+    while lsa_core::hrtf::set_if_cached(&sofa).is_none() || lsa_core::hrtf::bank_if_cached(&sofa, 48000).is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(600), "the set and the bank were not built");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(lsa_core::hrtf::set_if_cached(&sofa).is_some(), "the HRTF set is cached too");
 }

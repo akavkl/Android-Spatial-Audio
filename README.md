@@ -9,10 +9,10 @@ This repository holds the engine that sits between AudioFlinger and the renderer
 What the engine does:
 
 - **Inputs**: tracks with up to Android's 26 channel positions, Ambisonics tracks (ACN/SN3D, rendered up to order 7), and mono or stereo. Each track is mixed at its own channel layout; no downmix happens before the renderer.
-- **Headphones**: binaural through an HRTF set in a SOFA file. The bed's positions and the Ambisonics are summed into one 7th-order scene, which is turned with the head and rendered with one set of filters. LFE goes to both ears.
+- **Headphones**: binaural through an HRTF set in a SOFA file. Each bed position has its own pair of filters, as in Linux Spatial Audio's headphones mode; Ambisonics go through a 7th-order scene with one set of filters. LFE goes to both ears.
 - **Speakers**: Linux Spatial Audio's speakers mode (directions the speakers can't cover become virtual speakers with crosstalk cancellation; distances, levels, bass management and per-speaker EQ).
-- **Pass-through**: tracks that are not spatialized play 1:1 on the channels the device has; the rest are panned.
-- **Head tracking**: head poses from Android's head tracker turn the scene, within one mixer cycle.
+- **Pass-through**: tracks that are not spatialized play 1:1 on the channels the device has; the rest are panned. A stereo track on a stereo device, or a mono track alone, is added to the output without running the renderer at all.
+- **Head tracking**: head poses from Android's head tracker move the bed's filters and turn the Ambisonics scene, within one mixer cycle (the bed's new filters are spread over 20 ms when the cycle is shorter).
 - **Settings**: Linux Spatial Audio's `settings.ini` format, with a section per device, EQ curve files and imported SOFA files.
 - **Real-time safe**: the mixer thread never allocates, frees, locks, logs or does I/O, and takes no page faults. Designs are built on worker threads and swapped in by pointer.
 
@@ -86,8 +86,10 @@ adb shell 'cd /data/local/tmp/lsa && taskset 1 ./lsa-bench --rate 192000 \
 | `hp-all` | headphones, a 26-position bed and an order-7 Ambisonics scene, head tracking on |
 | `spk-714` | the phone's stereo speaker, a 7.1.4 bed, spatialized |
 | `plain-51` | a 5.1 bed and a stereo track, not spatialized |
+| `plain-20` | a stereo track alone, not spatialized (no engine) |
+| `plain-10` | a mono track alone, not spatialized (no engine) |
 
-Options: `--rate`, `--frames` (default: 4 ms), `--cycles`, `--sofa`, `--data` (settings and caches), `--still` (head tracking off), `--turned` (the head turned and at rest), `--fault-trace`. `taskset` picks the core; on a Pixel 7 Pro the masks `1`, `10` and `40` are a Cortex-A55, an A78 and an X1. On the host: `pixi run cargo run --release -p lsa-bench -- hp-714`.
+Options: `--rate`, `--frames` (default: 4 ms; a mixer thread's cycle is 20 ms), `--cycles`, `--sofa`, `--data` (settings and caches), `--still` (head tracking off), `--turned` (the head turned and at rest), `--fault-trace`. `taskset` picks the core; on a Pixel 7 Pro the masks `1`, `10` and `40` are a Cortex-A55, an A78 and an X1. On the host: `pixi run cargo run --release -p lsa-bench -- hp-714`.
 
 The bench runs at ordinary priority. Measure with the phone idle: when it is busy, p99 and the largest cycle are several times the median.
 
@@ -97,17 +99,33 @@ Pixel 7 Pro, 4 ms mix cycles, one core, median / p99 as a share of the cycle:
 
 | Scenario | Rate | Cortex-A55 | Cortex-A78 | Cortex-X1 |
 |---|---|---|---|---|
-| headphones 7.1.4, head moving | 48 kHz | 17.2 / 22.2 % | 4.4 / 5.4 % | 2.4 / 3.4 % |
-| | 192 kHz | 62.8 / 66.8 % | 15.9 / 18.0 % | 11.3 / 13.4 % |
-| headphones, 26 positions + order 7, head moving | 48 kHz | 19.7 / 24.8 % | 5.0 / 6.1 % | 2.9 / 3.9 % |
-| | 192 kHz | 73.7 / 78.2 % | 18.4 / 20.5 % | 12.9 / 14.8 % |
-| speaker 7.1.4 | 48 kHz | 2.9 / 3.9 % | 0.6 / 0.8 % | 0.4 / 0.4 % |
-| | 192 kHz | 11.2 / 15.0 % | 2.8 / 3.6 % | 1.4 / 1.9 % |
-| plain 5.1 + stereo | 192 kHz | 1.4 / 1.9 % | 0.2 / 0.2 % | 0.2 / 0.2 % |
+| headphones 7.1.4, head moving | 48 kHz | 8.2 / 10.0 % | 1.8 / 2.4 % | 0.9 / 1.3 % |
+| | 192 kHz | 31.5 / 36.2 % | 6.9 / 8.1 % | 4.0 / 5.0 % |
+| headphones, 26 positions + order 7, head moving | 48 kHz | 34.0 / 43.4 % | 8.0 / 9.7 % | 5.0 / 6.3 % |
+| | 192 kHz | 126.3 / 132.2 % | 30.9 / 33.4 % | 22.5 / 25.0 % |
+| speaker 7.1.4 | 48 kHz | 2.8 / 4.2 % | 0.6 / 0.8 % | 0.3 / 0.4 % |
+| | 192 kHz | 10.3 / 12.1 % | 2.6 / 3.2 % | 1.3 / 1.6 % |
+| plain 5.1 + stereo | 192 kHz | 1.0 / 1.5 % | | |
 
-- With the head at rest, turned or not, 7.1.4 on headphones at 192 kHz takes 53 % of the cycle on the A55.
-- Memory the bench process adds with its engines and caches: about 41 MB for headphones, 30 MB for the speaker, 18 MB for plain tracks.
+With a mixer thread's usual 20 ms cycle, on the Cortex-A55 (median / p99):
+
+| Scenario | 48 kHz (960 frames) | 192 kHz (3840 frames) |
+|---|---|---|
+| a stereo track alone, plain | 0.02 / 0.02 % | 0.1 / 0.1 % |
+| a mono track alone, plain | 0.07 / 0.07 % | 0.3 / 0.4 % |
+| plain 5.1 + stereo | 0.2 / 0.4 % | 0.9 / 1.1 % |
+| speaker 7.1.4 | 1.7 / 2.4 % | 9.9 / 10.7 % |
+| headphones 7.1.4, head not tracked | 1.5 / 1.7 % | 9.8 / 11.9 % |
+| headphones 7.1.4, head moving | 1.8 / 6.0 % (mean 3.5 %) | 11.2 / 27.1 % (mean 17.1 %) |
+| headphones, 26 positions + order 7, head not tracked | 10.6 / 16.0 % | 71.4 / 73.2 % |
+| headphones, 26 positions + order 7, head moving | 15.4 / 30.6 % (mean 18.0 %) | 85.6 / 118.9 % (mean 99.0 %) |
+
+- A bed on headphones costs by its positions (a pair of filters each; with head tracking off, a pair for every two positions that mirror each other), and a cycle in which the head has turned costs more: the filters of the positions that play are made again and both sets render. A 26-position bed together with a 7th-order Ambisonics track, at 192 kHz, with the head moving, takes a whole Cortex-A55 on average and more in its worst cycles (in 4 ms cycles: more than one; it fits a Cortex-A78 three times over).
+- A 10 ms cycle at 48 kHz (480 frames, a Bluetooth headset's thread), a 7.1.4 bed on headphones, on the Cortex-A55: 186 us (1.9 %) with head tracking off, 202 us (2.0 %) with the head tracked, turned and at rest, 575 us (5.7 %) with the head moving.
+- The 20 ms table's headphone rows were measured on 2026-12-13 with the engine as it is now; the 4 ms table and the other rows are from before that day's changes, which do not reach them (blocks of 192 and 768 frames, the speaker, plain tracks).
+- Memory the bench process adds with its engines and caches: about 29 MB for headphones at 48 kHz (40 MB at 192 kHz), 26 MB for the speaker, 16 MB for plain tracks.
 - No page faults inside the timed cycles.
+- The bench's steady load holds the core at its top clock (2.1 GHz for the A55); a mixer thread that wakes every 20 ms runs at lower clocks and with colder caches, so the same work takes longer there.
 
 These numbers are the render call alone. AudioMixer's own work per track (resampling, format conversion, volume) comes on top once the engine runs inside AudioFlinger.
 
@@ -117,9 +135,10 @@ Per mix cycle, AudioMixer writes each track at the track's own channel mask into
 
 | What plays | Headphones | Speakers, pass-through |
 |---|---|---|
-| spatialized bed | each position an object of a 7th-order scene, the spatialized Ambisonics added, the scene turned with the head, one set of binaural filters | Linux Spatial Audio's Master in the device's mode |
-| spatialized Ambisonics | (in the bed's scene) | Master Ambisonics (AllRAD) |
-| plain bed, plain Ambisonics | pass-through | pass-through |
+| spatialized bed | Linux Spatial Audio's Master: a pair of HRTF filters per position, which follow a tracked head (made again from a bank of minimum-phase filters when the head has turned a quarter of a degree, the old and the new crossfaded); with head tracking off, positions that mirror each other share their filters (half as many, the same sound) | Linux Spatial Audio's Master in the device's mode |
+| spatialized Ambisonics | a 7th-order scene turned with the head, one set of binaural filters | Master Ambisonics (AllRAD) |
+| plain bed | pass-through; without an engine at all while nothing folds and no peak reaches the limiter (a stereo track on a stereo device, a mono track alone) | the same |
+| plain Ambisonics | pass-through | pass-through |
 
 A track switches between spatialized and plain with a 20 ms crossfade. Designs (filters, matrices, EQ) are built on worker threads and crossfaded in. Engines are created when a track attaches, before it plays, and freed by a manager thread once the mixer thread no longer reads them.
 
@@ -146,6 +165,7 @@ By design the engine renders AudioFlinger's mixer threads only; direct, offload,
 | `lsa-af/include/lsa_af.h` | the C header |
 | `lsa-af/tests/` | `no_alloc`, `render`, `warm_up`, `lockfile` |
 | `bench/` | `lsa-bench` |
+| `tables/` | `lsa-tables`: writes an HRTF set's tables on the build host as the renderer keeps them on disk, for a ROM image (so no boot builds them) |
 | `docs/` | `design.md`, `handoff.md` |
 | `third_party/libmysofa-1.3.5/` | libmysofa's source for phone builds (its release tarball is not in git; its SHA-256 is in `third_party/libmysofa-1.3.5.sha256`) |
 | `pixi.toml`, `.cargo/config.toml` | the toolchain and the phone build's flags |

@@ -2,7 +2,10 @@
 
 Status: approved plan of 2026-12-12 (`~/.claude/plans/plan-option-1-use-zany-pumpkin-of-41e5f1c7-855e-4b30-ba60-a333009658c8.md`),
 phases B (this project: the `lsa-af` crate, built and tested on the host, cross-built for the
-phone) and C (the GrapheneOS addons in `/mnt/User_data/Graphene_Custom`, not started).
+phone) and C (the GrapheneOS addons in `/mnt/User_data/Graphene_Custom`: begun, see
+`docs/handoff.md`). The headphones' path, the plain bed without an engine and the fixed call's
+block changed on 2026-12-12 and 13 ("Efficiency after the first measurement in AudioFlinger"
+below; the sections here describe the engine as it is now).
 
 ## What runs where
 
@@ -23,9 +26,11 @@ phone) and C (the GrapheneOS addons in `/mnt/User_data/Graphene_Custom`, not sta
   - the file mailbox the LSA app writes through;
   - the **manager thread** (`lsa-manager`, nice 10): facts and parameters, engines, files, every
     free;
-  - at init, a warm-up thread (nice 10) builds the HRTF set the settings name and its headphone
-    SH filters at 48 kHz into the memory and disk caches, so the first headphones play their
-    final design at once (`tests/warm_up.rs`).
+  - at init, the tables the image ships for the default HRTF set (`cache/` beside the SOFA
+    file, written by `lsa-tables` during the ROM build) are taken into the HRTF cache
+    (`seed_cache`), and a warm-up thread (nice 10) loads, or builds, the HRTF set the settings
+    name and its bank at 48 kHz into the memory and disk caches, so the first headphones play
+    their final design at once (`tests/warm_up.rs`).
 - **One `ThreadShared` per AudioFlinger mixer thread** (`thread.rs`):
   - MIXER, and SPATIALIZER outputs created as mixer threads;
   - not DIRECT, OFFLOAD, MMAP, BIT_PERFECT or DUPLICATING (whose tracks reach the downstream
@@ -68,13 +73,24 @@ phone) and C (the GrapheneOS addons in `/mnt/User_data/Graphene_Custom`, not sta
 
      | Role | Headphones | Speakers, pass-through |
      |---|---|---|
-     | spatial bed | Master Objects: each position an object (distance off) at the device's `angles`; the spatial ACN bus added into its scene (`Instance::set_scene_add`); the scene turned with the head in the core (`Instance::scene_turn_mut`): one scene, one rotation, one MagLS design | the Master in the device's mode (VBAP, virtual speakers and crosstalk cancellation, distances, levels, bass management, EQ) |
-     | spatial ACN | (in the bed's scene) | Master Ambisonics (AllRAD) |
+     | spatial bed | the Master with `Config::listener_turns`: a pair of HRTF filters per position, which follow the head (`Instance::set_listener`) | the Master in the device's mode |
+     | spatial ACN | Master Objects with no object fed: the spatial ACN bus added into its scene (`Instance::set_scene_add`), the scene turned with the head in the core (`Instance::scene_turn_mut`) | Master Ambisonics (AllRAD) |
      | plain bed | the Master in pass-through | the Master in pass-through |
      | plain ACN | Master Ambisonics in pass-through | Master Ambisonics in pass-through |
-   - **LFE on headphones:** the spatial bed's LFE channels go through the plain bed, which puts
-     them on both ears at -6 dB × `lfe_gain_db` (Linux's headphones rule), late by the bed
-     objects' delay (`hrtf::ONSET_MARGIN_SAMPLES` + the interpolator's half: 28 samples at 48 kHz).
+   - **The plain bed without its engine:** where the plain bed's pass-through design is nothing
+     but gains, lsa-af adds the plain sources into the output itself, with the engine's
+     arithmetic (a source whose channels all play 1:1 from its frames; any other from the buses
+     times the gains), while every output channel is made of one position among those fed within
+     the renderer's `HOLD_S` (its headroom is then exactly 1), the sources' peaks times their
+     gains stay under the limiters' threshold, and the engine has had nothing to do for 2 s
+     (`PLAIN_SETTLE_S`). A stereo track on a stereo device and a mono track alone need no
+     engine; mono beside stereo folds onto the pair, so the engine takes them. What comes out is
+     the engine's output to the bit (`a_plain_source_in_the_devices_layout_plays_without_the_engine`).
+   - **LFE on headphones:** the Master's headphones design puts the LFE channels on both ears at
+     -6 dB × `lfe_gain_db` through its gain path, late by the filters' onset margin
+     (`hrtf::ONSET_MARGIN_SAMPLES`), as on Linux. lsa-af has no LFE path of its own.
+   - Each engine is told which of its inputs were fed this call and which outputs are read
+     (`Instance::set_live_inputs`, `set_outputs_read`): the others are neither scanned nor cleared.
    - Engine outputs (35 positions) map to the output's channels and are added into `out`.
 4. Global chains (OUTPUT_MIX, OUTPUT_STAGE, DEVICE: JamesDSP etc.) run on the rendered mix as
    stock, then the sink conversion and the HAL write.
@@ -85,20 +101,34 @@ phone) and C (the GrapheneOS addons in `/mnt/User_data/Graphene_Custom`, not sta
   the seqlock; each render reads it once (headphones, tracking mode world or screen).
 - The rotation goes into the core's frame (x front, y left, z up): r' = (r_y, -r_x, r_z), then
   Rodrigues in f64 (`pose.rs`). Translation is ignored; a pose that is not finite keeps the last.
-- A new pose builds M(R) (`lsa_core::rotation::matrix`, Ivanic–Ruedenberg) and the core turns
-  the encoded scene, the bed's objects and the Ambisonics bus summed, from the last call's M
-  to it over the call (`rotation::Turn`: the matrix at the call's start and its change over
-  the call, single precision, rows padded to fours; `Instance::scene_turn_mut`; nothing when M
-  is the identity). The bed's objects are placed once at the speakers' directions and stay
-  (the user, 2026-12-12: "Rotate the scene", in place of the plan's B4, objects re-committed
-  at R·d with a 10 ms glide: that cost 23 % of the cycle on an A55 at 192 kHz for 26
-  positions + order 7, the rotation 10 %). A pose is reached within one mixer cycle.
-- A turn at rest costs nothing when only the bed plays: with the same matrix throughout the
-  call, no Ambisonics added and no object in motion, the core applies the matrix to each
-  playing object's gains once (680 products an object) and writes the scene turned
-  (`Objects::encode_turned`), instead of rotating the scene (680 products a sample: 6 % of
-  the cycle on an A55 at 192 kHz). With Ambisonics playing the scene is rotated as before.
-- The ACN addend plays the objects' interpolator delay (23 samples at 48 kHz) earlier than the bed.
+  It takes stage directions into the head's frame.
+- **The bed** (the user, 2026-12-12: "Use per-position filters as you said that linux spatial
+  audio does for headphones, but also refactor head-tracking so that it works with per-position
+  filters"): the rotation goes to the bed's engine (`Instance::set_listener`) when it is a
+  quarter of a degree from the one the playing filters were made for (`LISTENER_STEP`: a head
+  tracker's poses never stand still, and every new rotation is new filters); the identity
+  (tracking off) always goes at once. In the core (`worker::Follow`, the Linux repository's
+  `docs/superpowers/specs/2026-12-13-head-tracked-position-filters-design.md`): the design's
+  filter set exists twice; for a new rotation the pairs of the inputs that carry signal are made
+  for their positions' turned directions from a bank of minimum-phase filters (`hrtf::Bank`:
+  the three mesh points around the direction, summed, delayed by their onset) into the copy that
+  does not play, both copies render that call's first chunk from one set of input transforms,
+  crossfaded, and the new copy plays on. A call shorter than 20 ms makes its share of the
+  filters (`FOLLOW_SPREAD_S`), the rest play on as they are until their turn. The identity
+  copies the design's own filters back: a tracked head facing the stage is Linux's headphones,
+  bit for bit (`a_spatial_bed_on_headphones_renders_as_linuxs_master`).
+- **The bed while head tracking is off** (2026-12-13): nothing turns, so the bed's design is
+  made with its mirrored positions folded (`Config::mirror_pairs`, "Efficiency after the first
+  measurement", below): half the filters, the same sound to about -110 dB. Whether the head is
+  tracked is part of the design (`config_for`, `Control::head_tracked`): switching head
+  tracking on or off is a new design, changed over with the core's usual 20 ms crossfade
+  (`Control::set_head_tracking_mode` counts it in the generation).
+- **The Ambisonics scene** (only while an Ambisonics track plays on headphones): a new pose
+  builds M(R) (`lsa_core::rotation::matrix`, Ivanic–Ruedenberg) and the core turns the scene
+  from the last call's M to it over the call (`rotation::Turn`, `Instance::scene_turn_mut`).
+- Until 2026-12-12 the bed was objects in that scene (the user then: "Rotate the scene", in
+  place of the plan's B4): 64 channels transformed per cycle whatever the bed had. That is
+  what the first measurement in AudioFlinger found unusable; see below.
 
 ## Efficiency (2026-12-12; the user: "runs on single core of A55 at 192 kHz", data oriented)
 
@@ -168,6 +198,70 @@ objects 199 against 228); the rotation at rest 261 us against 242, moving 358 ag
 Prefetching the next block's output lines measured slower (361 against 348); the tile's data
 kept on a few pages gained 8 % of the kernel and lost it to the copies. The kernels stay as
 the compiler orders them; the scratch code is `kbench/src/steps.rs` (hand-off, "Scratch").
+
+## Efficiency after the first measurement in AudioFlinger (2026-12-12 and 13)
+
+The first measurement of the engine inside AudioFlinger against the stock mixer on the same
+tracks (`docs/handoff.md`, "Efficiency work") showed 1.2 to 1.3 times stock's cycles for tracks
+that only pass through, 2.5 to 4.3 times for a bed spatialized for the speaker, and 14.6 s of
+CPU after a start. The user: "efficiency is horrendous ... This won't do at all." What it
+showed about the design, and what changed:
+
+- **A mix cycle runs every 20 ms with cold caches.** What a path costs there is mostly the code
+  and data it brings back into the caches, not its arithmetic: a mono track through the plain
+  bed's engine cost 108 thousand cycles a cycle over stock on the phone where the bench, which
+  runs cycles back to back, shows 11 thousand. So the cheapest engine is the one that does not
+  run: the plain bed without its engine ("Per mixer-thread cycle"), and an engine that touches
+  only what is live (`set_live_inputs`, `set_outputs_read`: before, 35 inputs were scanned and
+  33 silent outputs cleared every cycle, 134 KB).
+- **The block has to be the cycle, whatever its length.** A 960-frame cycle fell back to
+  power-of-two blocks (512: every input transformed twice a cycle); now any fixed call is whole
+  blocks on a transform padded to the next fast length (960 samples of block, 2048 points:
+  `engine::transform_len`), 350 us where 550 us were spent (7.1.4, the speaker, one A55).
+- **And the block has to stay in the first-level cache.** Past 2048 points a sample costs half
+  as much again and more on the A55 (192 kHz, us a sample: 0.51 in blocks of 1024, 0.88 at
+  1536, 1.03 at 1920), so a long cycle is cut into the fewest whole blocks of at most 1024
+  (`engine::call_block`: 3840 frames at 192 kHz are four blocks of 960), and the renderer's
+  chunks follow the blocks (a call of several blocks cut at 1024 samples rendered every block
+  in two parts: 18 % of the cycle where 12 % are spent now).
+- **A bed on headphones does not need a 64-channel scene.** Per-position filters ("Head
+  tracking"): 7.1.4 at 48 kHz with 20 ms cycles takes 2.0 % of an A55 with the head at rest
+  (the scene: 14 %), 4.4 % on average with the head moving (the scene: 15 %). The price: a
+  bed costs by its positions and a turn by its filters, so 26 positions together with a
+  7th-order Ambisonics track at 192 kHz, head moving, no longer fit one A55 (README,
+  "Measurements"). A cycle in which the head has turned costs 67 thousand cycles a filter at
+  48 kHz (28 making its taps, 39 transforming them into place) and the first chunk rendered
+  twice; candidates not tried are in the Linux repository's
+  `docs/superpowers/plans/2026-12-13-android-efficiency.md`.
+- **A filter that fits one transform is one partition** (2026-12-13). The headphones' filters
+  are 501 taps at 48 kHz; in blocks of 480 (a 10 ms cycle) on 1024 points they were two
+  partitions, the second with 21 taps, with a lane of past spectra kept and summed per block
+  for it. The window is now the transform's n samples and a filter's last partition holds up to
+  n - b + 1 taps (`engine::last_taps`: 545 in blocks of 480): one partition, no lane, and a
+  turned filter is one transform. 252 us a cycle became 196 (7.1.4, head not tracked, one
+  A55), 792 became 562 with the head tracked and moving.
+- **The transform is as short as the filters allow** (2026-12-13; libspatialaudio's sizing
+  rule, taken clean-room: the Linux repository's `docs/clean-room-libspatialaudio.md`). Twice
+  the block is only needed for partitions of a block's length; a block of 960 with 501-tap
+  filters needs 1460 points, so it runs on 1536, not 2048 (`engine::fitted_len`): 400 us a
+  cycle became 310. The speaker's crosstalk filters are 597 taps: 20 too many for it
+  (`docs/handoff.md`, "Questions waiting for the user").
+- **Positions that mirror each other share their filters** (2026-12-13; libspatialaudio's
+  symmetric head, for filters per position). With a mirror-symmetric HRTF set, a position at
+  +az and one at -az (x and y; n the filter to a position's own side's ear, r the one to the
+  far ear) give L = x n + y r and R = x r + y n, so half the ears' sum is (x + y)(n + r)/2
+  and half their difference (x - y)(n - r)/2: two filters where four were, and a position in
+  the median plane is one. The engine adds or subtracts the two positions' spectra where the
+  filter multiplies them (`engine::coupled`, `cmac2`): each position is still transformed
+  once, a silent one not at all, and no window or lane changes. 196 us a cycle became 186 at
+  480 frames, 310 became 291 at 960. Only while head tracking is off ("Head tracking").
+- **No boot builds tables.** `lsa-tables` writes the default HRTF set's tables (the analysed
+  set, the bank and the SH filters at 48 kHz: 6 MB) on the build host under the key the phone
+  computes, the image ships them and `seed_cache` takes them: 5 ms of CPU in the 14 s after a
+  start where there were 14.6 s.
+
+The Cortex-A55's clock under the bench's steady load is 2.1 GHz (`scaling_cur_freq` read while
+it runs; 738 MHz is what the governor falls back to after it): bench times are at that clock.
 
 ## Engines' life
 

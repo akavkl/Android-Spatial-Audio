@@ -336,14 +336,20 @@ fn status(c: &ctx::Ctx, out: &mut [u8]) -> usize {
         let f = t.facts();
         let _ = writeln!(
             w,
-            "thread {}: {} Hz, {} frames, device {} ({}), mode {:?}, latency {}{}",
+            "thread {}: {} Hz, {} frames, device {} ({}), mode {}, latency {}{}{}",
             t.id,
             t.rate(),
             t.cap,
             f.device,
             layout::Names(f.positions),
-            t.params_mode(),
+            match t.params_mode() {
+                Some(lsa_core::config::Mode::Headphones) => "headphones",
+                Some(lsa_core::config::Mode::Speakers) => "speakers",
+                Some(lsa_core::config::Mode::Passthrough) => "pass-through",
+                None => "none",
+            },
             t.latency(),
+            if t.plain_direct() { ", plain sources without an engine" } else { "" },
             if t.in_standby() { ", standby" } else { "" }
         );
         for role in ROLES {

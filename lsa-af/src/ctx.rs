@@ -80,6 +80,7 @@ pub fn init_with(data_dir: PathBuf, default_sofa: String, start_manager: bool) -
     let ctx = CTX.get_or_init(|| {
         fresh = true;
         let _ = std::fs::create_dir_all(data_dir.join("cache"));
+        seed_cache(&default_sofa, &data_dir.join("cache"));
         lsa_core::cache::set_dir(Some(data_dir.join("cache")));
         let mut kept = BTreeMap::new();
         load_kept(&data_dir, Path::new(""), &mut kept);
@@ -105,12 +106,54 @@ pub fn init_with(data_dir: PathBuf, default_sofa: String, start_manager: bool) -
     ctx
 }
 
+/// The tables the image ships for the default HRTF set (`cache/` beside the
+/// SOFA file: written by `lsa-tables` during the ROM build), into the HRTF
+/// cache when they are not there: the first start after an install or an
+/// update reads them (3 MB) instead of building them (7 s of CPU on the big
+/// cores, more on the little ones). Their names are the renderer's own
+/// (`<path>-<sofa>-<build>...`, 16 hex digits each); the tables of the same
+/// SOFA path under another key (an earlier build's) go, as they do when the
+/// renderer writes one. Before the renderer is told its cache directory.
+fn seed_cache(default_sofa: &str, cache: &Path) {
+    let table = |n: &str| n.ends_with(".set") || n.ends_with(".sh") || n.ends_with(".bank");
+    let Some(image) = Path::new(default_sofa).parent().map(|d| d.join("cache")) else { return };
+    let Ok(rd) = std::fs::read_dir(&image) else { return };
+    let names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| table(n))
+        .collect();
+    for name in &names {
+        let (src, dst) = (image.join(name), cache.join(name));
+        let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+        if len(&src).is_some() && len(&src) == len(&dst) {
+            continue;
+        }
+        // Whole or not at all: a file cut short would be a miss and a rebuild.
+        let tmp = cache.join(format!("{name}.seed"));
+        if std::fs::copy(&src, &tmp).is_err() || std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    let same_path = |a: &str, b: &str| a.len() > 17 && b.len() > 17 && a.as_bytes()[..17] == b.as_bytes()[..17];
+    let Ok(rd) = std::fs::read_dir(cache) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if table(&n) && !names.contains(&n) && names.iter().any(|s| same_path(s, &n)) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// At boot (its own thread, below the audio and binder threads): the
 /// renderer's code and read-only data mapped (`engine::map_code`: the first
 /// render to run a precompiled variant would otherwise fault its pages in on
-/// a mixer thread), then the HRTF set the settings name and its headphone SH
-/// filters at 48 kHz, into the memory and disk caches, so the first
-/// headphones play their final design at once rather than the stand-in.
+/// a mixer thread), then the HRTF set the settings name and its bank at 48
+/// kHz (the headphones' per-position filters under a head that turns),
+/// into the memory and disk caches, so the first headphones play their
+/// final design at once rather than the stand-in. (The SH filters, for
+/// Ambisonics on headphones, are read when a track needs them.)
 fn warm_up(ctx: &'static Ctx) {
     nice(10);
     lsa_core::engine::map_code();
@@ -119,7 +162,7 @@ fn warm_up(ctx: &'static Ctx) {
         hrtf = ctx.default_sofa.clone();
     }
     let _ = lsa_core::hrtf::set_with_source(&hrtf);
-    let _ = lsa_core::hrtf::headphone_sh_with_source(&hrtf, 48000);
+    let _ = lsa_core::hrtf::bank_with_source(&hrtf, 48000);
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -352,6 +395,58 @@ fn nice(_: i32) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_images_tables_are_taken_once_and_replace_an_earlier_builds() {
+        let root = std::env::temp_dir().join(format!("lsa-seed-{}", std::process::id()));
+        let (image, cache) = (root.join("etc/cache"), root.join("data/cache"));
+        std::fs::create_dir_all(&image).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let sofa = root.join("etc/default.sofa");
+        let sofa = sofa.to_str().unwrap();
+        let path = "aaaaaaaaaaaaaaaa"; // the hash of the SOFA file's path
+        let new_set = format!("{path}-bbbbbbbbbbbbbbbb-cccccccccccccccc.set");
+        let new_sh = format!("{path}-bbbbbbbbbbbbbbbb-cccccccccccccccc-48000.sh");
+        let new_bank = format!("{path}-bbbbbbbbbbbbbbbb-cccccccccccccccc-48000.bank");
+        std::fs::write(image.join(&new_set), b"set of this build").unwrap();
+        std::fs::write(image.join(&new_sh), b"sh of this build").unwrap();
+        std::fs::write(image.join(&new_bank), b"bank of this build").unwrap();
+        std::fs::write(image.join("README"), b"not a table").unwrap();
+        // In the cache: an earlier build's tables of the same path, another path's, a GraphicEQ's.
+        let old_set = format!("{path}-bbbbbbbbbbbbbbbb-dddddddddddddddd.set");
+        let old_sh = format!("{path}-bbbbbbbbbbbbbbbb-dddddddddddddddd-44100.sh");
+        let old_bank = format!("{path}-bbbbbbbbbbbbbbbb-dddddddddddddddd-48000.bank");
+        let other = "eeeeeeeeeeeeeeee-bbbbbbbbbbbbbbbb-dddddddddddddddd.set";
+        let geq = format!("{path}-0000000000000000-dddddddddddddddd-48000.geq");
+        for n in [old_set.as_str(), &old_sh, &old_bank, other, &geq] {
+            std::fs::write(cache.join(n), b"there before").unwrap();
+        }
+        let have = |n: &str| cache.join(n).exists();
+        let read = |n: &str| std::fs::read(cache.join(n)).unwrap();
+
+        seed_cache(sofa, &cache);
+        assert!(have(&new_set) && have(&new_sh) && have(&new_bank) && !have("README"));
+        assert_eq!(read(&new_set), b"set of this build");
+        assert_eq!(read(&new_sh), b"sh of this build");
+        assert_eq!(read(&new_bank), b"bank of this build");
+        assert!(!have(&old_set) && !have(&old_sh) && !have(&old_bank), "an earlier build's tables of this path go");
+        assert!(have(other) && have(&geq), "another path's tables and other files stay");
+
+        // Taken once: a table of the same length in the cache is left alone.
+        std::fs::write(cache.join(&new_set), b"SET OF THIS BUILD").unwrap();
+        seed_cache(sofa, &cache);
+        assert_eq!(read(&new_set), b"SET OF THIS BUILD");
+        // One cut short is replaced.
+        std::fs::write(cache.join(&new_sh), b"sh").unwrap();
+        seed_cache(sofa, &cache);
+        assert_eq!(read(&new_sh), b"sh of this build");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 5, "no temporary file is left");
+
+        // An image without tables: the cache stays as it is.
+        seed_cache(root.join("nowhere/default.sofa").to_str().unwrap(), &cache);
+        assert!(have(&new_set) && have(&new_sh) && have(other) && have(&geq));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn paths_the_app_may_write() {

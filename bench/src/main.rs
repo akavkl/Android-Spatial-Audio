@@ -7,13 +7,17 @@
 //! usage: lsa-bench [--rate R] [--frames N] [--cycles N] [--sofa PATH] [--data DIR] [--still | --turned] SCENARIO
 //!
 //! `--still`: head tracking off in the headphone scenarios (the head at rest, facing the
-//! stage: nothing is rotated). `--turned`: head tracking on, the head turned and at rest (one
-//! pose before the timed cycles, none during them).
+//! stage: the filters are the design's own). `--turned`: head tracking on, the head turned and
+//! at rest (one pose before the timed cycles, none during them).
 //!
-//! - `hp-714`: headphones, a 7.1.4 bed, spatialized, head tracking on (a pose every other cycle);
-//! - `hp-all`: headphones, a 26-position bed and an order-7 scene, spatialized, head tracking on;
+//! - `hp-714`: headphones, a 7.1.4 bed, spatialized, head tracking on (a pose every other
+//!   cycle: the bed's filters are written again and both sets render, crossfaded);
+//! - `hp-all`: headphones, a 26-position bed and an order-7 scene (which turns with the
+//!   head), spatialized, head tracking on;
 //! - `spk-714`: the speaker (stereo, transaural), a 7.1.4 bed, spatialized;
-//! - `plain-51`: a 5.1 bed and a stereo track, not spatialized.
+//! - `plain-51`: a 5.1 bed and a stereo track, not spatialized;
+//! - `plain-20`: a stereo track alone, not spatialized (the device's own layout: no engine);
+//! - `plain-10`: a mono track alone, not spatialized (the centre on both channels: no engine).
 
 use std::time::{Duration, Instant};
 
@@ -86,9 +90,9 @@ fn main() {
     let (device, mode, level, ht) = match scenario.as_str() {
         "hp-714" | "hp-all" => (WIRED_HEADPHONE, MODE_BINAURAL, LEVEL_MULTICHANNEL, HT_RELATIVE_WORLD),
         "spk-714" => (SPEAKER, MODE_TRANSAURAL, LEVEL_MULTICHANNEL, HT_DISABLED),
-        "plain-51" => (SPEAKER, MODE_TRANSAURAL, LEVEL_NONE, HT_DISABLED),
+        "plain-51" | "plain-20" | "plain-10" => (SPEAKER, MODE_TRANSAURAL, LEVEL_NONE, HT_DISABLED),
         other => {
-            eprintln!("unknown scenario {other:?}: hp-714, hp-all, spk-714 or plain-51");
+            eprintln!("unknown scenario {other:?}: hp-714, hp-all, spk-714, plain-51, plain-20 or plain-10");
             std::process::exit(2);
         }
     };
@@ -101,6 +105,8 @@ fn main() {
     let masks: Vec<(u32, u32)> = match scenario.as_str() {
         "hp-714" | "spk-714" => vec![(MASK_7_1_4, F_ELIGIBLE)],
         "hp-all" => vec![(MASK_ALL, F_ELIGIBLE), (acn_mask(7), F_ELIGIBLE)],
+        "plain-20" => vec![(STEREO, F_ELIGIBLE)],
+        "plain-10" => vec![(layout::MONO, F_ELIGIBLE)],
         _ => vec![(MASK_5_1, F_ELIGIBLE), (STEREO, 0)],
     };
     let srcs: Vec<Src> = masks
@@ -136,7 +142,7 @@ fn main() {
             t.engine_sink(r).is_none() || (!st.is_empty() && !st.contains("tables are built") && !st.contains("being built"))
         });
         let wanted = match scenario.as_str() {
-            "plain-51" => [Role::PlainBed].as_slice(),
+            "plain-51" | "plain-20" | "plain-10" => [Role::PlainBed].as_slice(),
             _ => [Role::SpatialBed].as_slice(),
         };
         if ready && wanted.iter().all(|&r| t.engine_sink(r).is_some()) {

@@ -93,7 +93,7 @@ fn the_mixer_thread_and_control_paths_never_allocate() {
             }
             cycle(&t, &srcs, &mut out, stride, frames, &mut |_, _, _| rng.next() * 0.1);
             match i {
-                // Speakers to headphones: the bed becomes objects turned with the head.
+                // Speakers to headphones: the bed's filters follow the head, the Ambisonics' scene turns with it.
                 300 => t.device_changed(&[WIRED_HEADPHONE], &[b""]),
                 500 => t.standby(),
                 // Headphones to the speaker again.
@@ -106,8 +106,8 @@ fn the_mixer_thread_and_control_paths_never_allocate() {
         assert!(out.iter().all(|v| v.is_finite()), "cycle {i}");
         heard[i / 300] += out.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
         if i == 450 {
-            assert_eq!(t.engine_sink(Role::SpatialBed), Some(lsa_core::render::Sink::Objects), "headphones: the bed as objects");
-            assert_eq!(t.engine_sink(Role::SpatialAcn), Some(lsa_core::render::Sink::Decoder), "still held (grace)");
+            assert_eq!(t.engine_sink(Role::SpatialBed), Some(lsa_core::render::Sink::Master), "headphones: the bed on the Master");
+            assert_eq!(t.engine_sink(Role::SpatialAcn), Some(lsa_core::render::Sink::Objects), "headphones: the Ambisonics in the scene");
         }
     }
     assert_eq!(calls, 0, "allocator calls on the mixer thread's paths");

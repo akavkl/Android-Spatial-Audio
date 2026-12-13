@@ -1,6 +1,6 @@
 //! What LSA renders on a mixer thread: pass-through, parity with lsa-core's
-//! own sinks (Linux's Master and Master Objects), the headphones' LFE path,
-//! head tracking, rates and layouts, and a thread's life.
+//! own sink (Linux's Master, on speakers and on headphones), the headphones'
+//! LFE, head tracking, rates and layouts, and a thread's life.
 //!
 //! The control block is the process's: the tests take turns (`serial`).
 
@@ -14,8 +14,7 @@ use lsa_af::engine::{self, Role};
 use lsa_af::layout::{self, Layout, MONO, STEREO, acn_mask};
 use lsa_af::thread::{F_ELIGIBLE, MAX_SOURCES, ThreadShared};
 use lsa_core::config::Config;
-use lsa_core::geometry::unit;
-use lsa_core::positions::{IS_LFE, N_POS};
+use lsa_core::positions::N_POS;
 use lsa_core::render::{Instance, Sink};
 use lsa_core::worker::ConfigSource;
 
@@ -144,6 +143,105 @@ fn plain_stereo_on_a_stereo_device_passes_through_exactly() {
     t.dead.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// A plain source in the device's own layout needs no engine: its frames are
+/// added straight into the output. Nor does one the pass-through only pans
+/// (a mono track alone): its bus times the gains. The plain bed's engine
+/// takes over for the call in which a peak reaches the limiters' threshold or
+/// sources arrive that fold onto one channel (the headroom), and keeps them
+/// until it has nothing left to do to them; by then what it gives back is
+/// what the direct path makes, to the bit.
+#[test]
+fn a_plain_source_in_the_devices_layout_plays_without_the_engine() {
+    let _turn = serial();
+    let c = setup(LEVEL_NONE, SPEAKER, Some(MODE_TRANSAURAL), HT_DISABLED);
+    let (frames, stride, rate) = (256, 2, 48000);
+    let t = ThreadShared::create(c, 23, rate, frames, STEREO, (SPEAKER, ""));
+    t.device_changed(&[SPEAKER], &[b""]);
+    let srcs = [attach(&t, STEREO, F_ELIGIBLE), attach(&t, MONO, 0)];
+    settle(c, &t, &srcs, stride, frames, &[Role::PlainBed]);
+    let stereo = [Src { k: srcs[0].k, slot: srcs[0].slot, ch: srcs[0].ch, flags: srcs[0].flags }];
+    let both = [
+        Src { k: srcs[0].k, slot: srcs[0].slot, ch: srcs[0].ch, flags: srcs[0].flags },
+        Src { k: srcs[1].k, slot: srcs[1].slot, ch: srcs[1].ch, flags: srcs[1].flags },
+    ];
+    let mut out = vec![0.0f32; frames * stride];
+    let exact = |out: &[f32], s: &Src| out.iter().zip(unsafe { std::slice::from_raw_parts(s.slot, frames * 2) }).all(|(a, b)| a == b);
+    let tone = |call: usize, amp: f32| move |_: usize, ch: usize, f: usize| ((call * frames + f) as f32 * 0.013 + ch as f32).sin() * amp;
+    // The engine keeps the plain bed for 2 s after its last work (`PLAIN_SETTLE_S`), and has
+    // work for as long as its headroom remembers sources that fold (2 s: lsa-core's HOLD_S).
+    let two_s = 2 * rate as usize / frames + 2;
+    let four_s = 2 * two_s;
+
+    // (`settle` played the mono source too, which folds onto the pair)
+    for call in 0..four_s {
+        cycle(&t, &stereo, &mut out, stride, frames, &mut tone(call, 0.3));
+    }
+    // Alone and quiet: direct, 1:1.
+    for call in 0..20 {
+        cycle(&t, &stereo, &mut out, stride, frames, &mut tone(call, 0.3));
+        assert!(t.plain_direct() && exact(&out, &stereo[0]), "call {call}: direct and 1:1");
+    }
+    // A peak above the limiters' threshold: the engine, which limits it.
+    cycle(&t, &stereo, &mut out, stride, frames, &mut tone(20, 1.5));
+    assert!(!t.plain_direct(), "the loud call goes through the engine");
+    let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak < 1.0 && !exact(&out, &stereo[0]), "limited: peak {peak}");
+    // Quiet again: the engine keeps the source while its limiter recovers, and
+    // is exact again well before the source goes back to the direct path.
+    let mut back = None;
+    for call in 21..21 + two_s + 20 {
+        cycle(&t, &stereo, &mut out, stride, frames, &mut tone(call, 0.3));
+        if t.plain_direct() && back.is_none() {
+            back = Some(call - 21);
+        }
+        // (the limiter's attenuation decays with an 80 ms time constant: below what an f32
+        // gain of 1 can show within 1.4 s, whatever the peak was)
+        if call - 21 > 3 * rate as usize / frames / 2 {
+            assert!(exact(&out, &stereo[0]), "call {call}: 1:1 from 1.5 s after the peak (direct: {})", t.plain_direct());
+        }
+    }
+    let back = back.expect("the direct path comes back");
+    assert!(back >= two_s - 3 && back <= two_s + 1, "direct again after {back} calls (2 s are {two_s})");
+    // A mono source beside it has to be panned: the engine has both from that call on.
+    cycle(&t, &both, &mut out, stride, frames, &mut tone(0, 0.2));
+    assert!(!t.plain_direct(), "a source the device has no channel for takes the engine");
+    assert!(!exact(&out, &both[0]), "the mono source is in the output too");
+
+    // The mono source alone needs only its panning gains, and nothing folds onto the pair: the
+    // engine while it still remembers the pair (its headroom), then no engine, and the same
+    // frames come out to the bit. The same block every call, so the two can be compared.
+    let mono = [Src { k: srcs[1].k, slot: srcs[1].slot, ch: srcs[1].ch, flags: srcs[1].flags }];
+    let mut by_engine = Vec::new();
+    for call in 0..four_s + 40 {
+        cycle(&t, &mono, &mut out, stride, frames, &mut tone(7, 0.25));
+        if call == four_s - 20 {
+            assert!(!t.plain_direct(), "the engine has the mono source until it has forgotten the pair");
+            by_engine = out.clone();
+        }
+        if call > four_s + 2 {
+            assert!(t.plain_direct(), "call {call}: the mono source alone plays without the engine");
+            assert!(out.iter().zip(&by_engine).all(|(a, b)| a.to_bits() == b.to_bits()), "call {call}: as the engine made it");
+        }
+    }
+    let x = unsafe { std::slice::from_raw_parts(mono[0].slot, frames) };
+    let g = out[2 * 100] / x[100];
+    assert!((g - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3 && out[2 * 100] == out[2 * 100 + 1], "the centre on both channels, gain {g}");
+    // Two mono sources share the centre's bus: still no engine, their sum times the gain.
+    let second = attach(&t, MONO, 0);
+    let two = [
+        Src { k: srcs[1].k, slot: srcs[1].slot, ch: srcs[1].ch, flags: srcs[1].flags },
+        Src { k: second.k, slot: second.slot, ch: second.ch, flags: second.flags },
+    ];
+    cycle(&t, &two, &mut out, stride, frames, &mut |i: usize, _: usize, f: usize| (f as f32 * (0.02 + 0.01 * i as f32)).sin() * 0.2);
+    assert!(t.plain_direct(), "two mono sources: no engine");
+    let (a, b) = unsafe { (std::slice::from_raw_parts(two[0].slot, frames), std::slice::from_raw_parts(two[1].slot, frames)) };
+    for f in 0..frames {
+        let want = g * (a[f] + b[f]);
+        assert!(out[2 * f] == want && out[2 * f + 1] == want, "frame {f}: {} against {want}", out[2 * f]);
+    }
+    t.dead.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// The buses are never cleared: the first source to reach a channel stores
 /// its samples, the next ones add theirs, and a source that stops leaves
 /// nothing behind (a call length that is no multiple of the mixing's blocks).
@@ -195,52 +293,49 @@ fn a_spatial_bed_on_speakers_renders_as_linuxs_master() {
     t.dead.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Headphones. A tracked head facing the stage: Linux's headphones, bit for
+/// bit: the Master's per-position filters, the LFE on both ears through its
+/// gain path. Head tracking off: the Master with its mirrored positions
+/// folded (`Config::mirror_pairs`, which lsa-core's own tests hold to Linux's
+/// headphones within -100 dB), bit for bit.
 #[test]
-fn a_spatial_bed_on_headphones_renders_as_master_objects() {
+fn a_spatial_bed_on_headphones_renders_as_linuxs_master() {
     let _turn = serial();
-    let c = setup(LEVEL_MULTICHANNEL, WIRED_HEADPHONE, Some(MODE_BINAURAL), HT_DISABLED);
-    let (frames, rate) = (480, 48000);
-    let t = ThreadShared::create(c, 12, rate, frames, STEREO, (WIRED_HEADPHONE, ""));
-    t.device_changed(&[WIRED_HEADPHONE], &[b""]);
-    let src = attach(&t, MASK_5_1, F_ELIGIBLE);
-    settle(c, &t, std::slice::from_ref(&src), 2, frames, &[Role::SpatialBed]);
-    assert_eq!(t.engine_sink(Role::SpatialBed), Some(Sink::Objects));
-    let cfg = engine::config_for(c, &t.facts(), &c.settings(), Role::SpatialBed);
-    assert_eq!((cfg.mode, cfg.object_max_distance), (lsa_core::config::Mode::Headphones, 0.0));
-    let serial = cfg.serial;
-    // Linux's Master Objects with the bed's objects where the speakers are.
-    let mut inst = Instance::with_objects(Sink::Objects, rate, Box::new(Fixed(cfg.clone())), engine::BED_OBJECTS).unwrap();
-    let obj: Vec<usize> = (0..engine::BED_OBJECTS).map(layout::core_position).collect();
-    {
-        let o = inst.objects_mut().unwrap();
-        for (k, &p) in obj.iter().enumerate() {
-            if IS_LFE[p] {
-                continue;
-            }
-            let (az, el) = cfg.angles[p];
-            let d = unit(az, el);
-            o.commit_values(k, 1.0, [-d[1], d[2], -d[0], 1.0, 10.0, 0.0]);
-        }
-        o.commits_done();
+    for (id, ht) in [(12, HT_RELATIVE_WORLD), (112, HT_DISABLED)] {
+        let c = setup(LEVEL_MULTICHANNEL, WIRED_HEADPHONE, Some(MODE_BINAURAL), ht);
+        let (frames, rate) = (480, 48000);
+        let t = ThreadShared::create(c, id, rate, frames, STEREO, (WIRED_HEADPHONE, ""));
+        t.device_changed(&[WIRED_HEADPHONE], &[b""]);
+        let src = attach(&t, MASK_5_1, F_ELIGIBLE);
+        settle(c, &t, std::slice::from_ref(&src), 2, frames, &[Role::SpatialBed]);
+        assert_eq!(t.engine_sink(Role::SpatialBed), Some(Sink::Master));
+        assert_eq!(t.engine_sink(Role::PlainBed), None, "the LFE needs no engine of its own");
+        let mut cfg = engine::config_for(c, &t.facts(), &c.settings(), Role::SpatialBed);
+        let tracked = ht == HT_RELATIVE_WORLD;
+        assert!(cfg.mode == lsa_core::config::Mode::Headphones && cfg.listener_turns == tracked && cfg.mirror_pairs != tracked);
+        let serial = cfg.serial;
+        // Linux's Master as Linux runs it: its filters stay where they are.
+        cfg.listener_turns = false;
+        let inst = Instance::new(Sink::Master, rate, Box::new(Fixed(cfg))).unwrap();
+        let Some(Layout::Positional { pos, .. }) = layout::parse(MASK_5_1) else { panic!() };
+        let of = move |i: usize| pos[..6].iter().position(|&p| p as usize == i);
+        side_by_side(c, &t, &src, inst, serial, &of, &[0, 1], 90, frames, true, 30..36);
+        t.dead.store(true, std::sync::atomic::Ordering::Release);
     }
-    let Some(Layout::Positional { pos, .. }) = layout::parse(MASK_5_1) else { panic!() };
-    // Object k reads the bed's channel at Android bit k's position (LFE silent here: its own path).
-    let of = move |k: usize| (k < engine::BED_OBJECTS && !IS_LFE[obj[k]]).then(|| pos[..6].iter().position(|&p| p as usize == obj[k])).flatten();
-    side_by_side(c, &t, &src, inst, serial, &of, &[0, 1], 90, frames, false, 30..36);
-    t.dead.store(true, std::sync::atomic::Ordering::Release);
 }
 
 #[test]
-fn headphones_play_lfe_on_both_ears_at_minus_6_db_with_the_objects_delay() {
+fn headphones_play_lfe_on_both_ears_at_minus_6_db_with_the_filters_margin() {
     let _turn = serial();
     let c = setup(LEVEL_MULTICHANNEL, WIRED_HEADPHONE, Some(MODE_BINAURAL), HT_DISABLED);
     let (frames, rate) = (480, 48000);
     let t = ThreadShared::create(c, 13, rate, frames, STEREO, (WIRED_HEADPHONE, ""));
     t.device_changed(&[WIRED_HEADPHONE], &[b""]);
     let srcs = [attach(&t, MASK_5_1, F_ELIGIBLE)];
-    settle(c, &t, &srcs, 2, frames, &[Role::SpatialBed, Role::PlainBed]);
+    settle(c, &t, &srcs, 2, frames, &[Role::SpatialBed]);
     t.standby();
-    let delay = lsa_core::hrtf::ONSET_MARGIN_SAMPLES as usize + lsa_core::objects::Interp::shared(rate as f64).half;
+    // The Master's gain path waits the filters' onset margin, so the LFE stays with them.
+    let delay = lsa_core::hrtf::ONSET_MARGIN_SAMPLES as usize;
     let lfe_at = |call: usize, f: usize| -> f32 {
         let n = (call * frames + f) as isize - delay as isize;
         if n < 0 { 0.0 } else { (n as f32 * 0.0031).sin() * 0.4 }
@@ -293,6 +388,47 @@ fn a_head_turned_left_hears_the_centre_on_the_right() {
     let (l2, r2) = energy(c, -std::f32::consts::FRAC_PI_3);
     let right_db = 10.0 * (r2 / l2).log10();
     assert!(right_db < -3.0, "turned right 60 degrees: R/L {right_db:.2} dB");
+    t.dead.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// A head tracker's poses never stand still: the bed's filters are made
+/// again only when the head has turned a quarter of a degree from the
+/// rotation they were made for.
+#[test]
+fn a_head_that_barely_moves_keeps_its_filters() {
+    let _turn = serial();
+    let c = setup(LEVEL_MULTICHANNEL, WIRED_HEADPHONE, Some(MODE_BINAURAL), HT_RELATIVE_WORLD);
+    let (frames, rate) = (480, 48000);
+    let t = ThreadShared::create(c, 15, rate, frames, STEREO, (WIRED_HEADPHONE, ""));
+    t.device_changed(&[WIRED_HEADPHONE], &[b""]);
+    let srcs = [attach(&t, MASK_5_1, F_ELIGIBLE)];
+    settle(c, &t, &srcs, 2, frames, &[Role::SpatialBed]);
+    let mut out = vec![0.0f32; frames * 2];
+    // The same block every call (a whole number of periods): once the filters have run in,
+    // every call's output is the same while the filters are.
+    let mut play = |c: &lsa_af::ctx::Ctx, yaw: f32| -> Vec<f32> {
+        c.control.set_pose([0.0, 0.0, 0.0, 0.0, 0.0, -yaw]);
+        for _ in 0..12 {
+            let mut fill = |_: usize, ch: usize, f: usize| if ch == 2 { (f as f32 * std::f32::consts::TAU * 7.0 / frames as f32).sin() * 0.2 } else { 0.0 };
+            cycle(&t, &srcs, &mut out, 2, frames, &mut fill);
+        }
+        out.clone()
+    };
+    let at = play(c, 0.3);
+    assert!(at.iter().any(|&v| v != 0.0));
+    let jitter = play(c, 0.3 + 0.001); // 0.06 degrees
+    assert!(jitter.iter().zip(&at).all(|(a, b)| a.to_bits() == b.to_bits()), "0.06 degrees: the same filters");
+    let moved = play(c, 0.3 + 0.02); // 1.1 degrees
+    assert!(moved.iter().zip(&at).any(|(a, b)| a != b), "1.1 degrees: new filters");
+    // Steps that add up are followed: 0.06 degrees a time from where the filters were made.
+    let mut last = moved.clone();
+    let mut changes = 0;
+    for k in 1..=10 {
+        let now = play(c, 0.32 + 0.001 * k as f32);
+        changes += usize::from(now.iter().zip(&last).any(|(a, b)| a != b));
+        last = now;
+    }
+    assert!((1..=3).contains(&changes), "0.6 degrees in ten steps: the filters follow in steps of a quarter degree ({changes} changes)");
     t.dead.store(true, std::sync::atomic::Ordering::Release);
 }
 
@@ -357,9 +493,9 @@ fn engines_are_made_when_sources_attach_before_they_play() {
     let _bed = attach(&t, MASK_5_1, F_ELIGIBLE);
     let _plain = attach(&t, STEREO, 0);
     c.manage_once();
-    // No render yet: the spatial bed (objects, headphones), and the plain bed (the stereo
-    // track, and the 5.1's LFE on headphones).
-    assert_eq!(t.engine_sink(Role::SpatialBed), Some(Sink::Objects));
+    // No render yet: the spatial bed (the Master, on headphones too), and the plain bed (the
+    // stereo track).
+    assert_eq!(t.engine_sink(Role::SpatialBed), Some(Sink::Master));
     assert_eq!(t.engine_sink(Role::PlainBed), Some(Sink::Master));
     assert_eq!(t.engine_sink(Role::SpatialAcn), None);
     t.dead.store(true, std::sync::atomic::Ordering::Release);
