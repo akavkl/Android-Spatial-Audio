@@ -15,7 +15,91 @@ seventh build, run `1VrHbu`). The three
 repositories were committed on 2026-12-15 (the user: "tag and commit"), with the fourth and
 the fifth session's work: this one tagged `v0.1.0`, the Linux repository `v3.0.8`
 (`e6ab695e85aa`), the OpenJOC fork `e1e016c8f080` without a tag. None is pushed.
-Graphene_Custom is not a git repository.
+Graphene_Custom is not a git repository. **Since 2026-12-15 the five addon switches of this work are
+on in Graphene_Custom's `addons.conf`** (the user: "Now I will build and test, enable the
+required flags"): `ENABLE_LSA_MIXER`, `ENABLE_MIXER_RT_NOALLOC`,
+`ENABLE_SPATIALIZER_ALL_ROUTES`, `ENABLE_STEREO_SPATIALIZATION_TOGGLE` and
+`ENABLE_OPENJOC_SCENE`, the combination the twelfth build was staged and compiled with
+(what they need was on already: `ENABLE_OPENJOC_EAC3`, `ENABLE_OPENJOC_SPATIALIZER_51`,
+`ENABLE_EAC3_JOC`); `scripts/build.sh`'s own reading of the file accepts it (`load_addons`,
+`check_addon_conflicts`). The build, the signing, the flash and the listening are the
+user's. Where this file says further down that a switch is 0, it describes that day.
+
+## The sixth session (2026-12-15): the settings page
+
+The phone runs the user's build 2026121507 with the five addons on (seen over adb, read only: the
+engine answers, 82416 mix cycles of a track played as objects; a Bluetooth loudspeaker comes out
+as `speakers`, its spatial audio switch off).
+
+Written: the Linux app as Settings' Spatial Audio page (`docs/design.md`, "The settings page").
+Here: `app/`, and `type` on the status's thread line (`lsa-af/src/lib.rs`). In Graphene_Custom:
+`scripts/patches/rom/lsa-mixer/packages/apps/Settings/0001`, the stereo switch moved onto that
+page (`stereo-spatialization-toggle/packages/apps/Settings/0001`), `scripts/overlay/lsa_settings`,
+`stage_lsa`, `addons.conf`. The Linux repository is unchanged: the files the page needs had no
+PipeWire in them, so the split of `control/` waits for the adb commands.
+
+Checked on the PC: `cargo test -p lsa-settings`; the JNI library built against the tree's `jni`
+crate and called from a JVM (`-Xcheck:jni`, panic=abort); the Java compiled against the last
+build's classes; the resources through aapt2; both patches re-applied to the tree in build order.
+
+The Settings side was then audited and refactored (the user: frontend only, no Rust): the calls
+off the main thread, a page that outlives a rotation, an engine that goes and comes back, partial
+imports deleted, the 3D view in landscape, accessibility; unit tests in Settings' robotests. It
+ran on the PC with the Rust library against a simulated audioserver.
+
+**Compiled in the tree** on 2026-12-15 (`m Settings liblsa_settings_jni audioserver`, integrated by
+`build.sh`: 312 steps, no error; R8 kept the pages and the native names, the library exports
+every function declared).
+
+### On the phone (2026-12-15, the user: "test on phone")
+
+Settings and audioserver bind-mounted over build 2026121507's, on a Bluetooth loudspeaker (A2DP,
+category speaker), dark theme; the settings read back from settings.ini or from
+`dumpsys media.audio_flinger`:
+- The device's switch (level 1), the four modes, a mode for all devices followed by the
+  loudspeaker, the device's own mode over it and its reset.
+- Latency (999 refused, 20 ms: 960 samples more), LFE gain, a speaker's azimuth, distance, level (-6 dB in
+  `speaker_correction`) and crossover (80 Hz in `bass`), the four resets in the menu.
+- Virtual speakers: none, SL and SR chosen (crosstalk cancellation on FL/FR), reset.
+- HRTF: a file that is no SOFA file refused with a message, MIT KEMAR imported and named by the
+  device's section, and deleted again by the reset.
+- The 3D view: a shaky tap moves nothing, a drag sets direction and distance and the warning
+  about the pair, a drag elsewhere turns it, a double tap resets it, a rotation keeps it.
+- The status page. "Spatialize stereo" in its new place: the engine's `stereo` follows it.
+
+Found there and fixed in the Settings patch: the number dialog's theme, two rows that looked for
+their view by an id the row's root had lost, a device's page titled "Spatial audio". Fixed in the
+liquid-glass addon (`LiquidGlassControls.kt`): it took the background of buttons in a
+`MaterialButtonGroup`, whose shape the group then sets, and the page crashed.
+
+The user then asked: "The 3D view, making it pinned to top. Add feature to select from the 3D
+view and jump to the same selected speaker." The view is in Settings' pinned header, above the
+list; a tap on a speaker rings it and scrolls the list to its values. Tried on the phone too, upright
+and in landscape (where the scene was painted outside its card: the card clips it now).
+
+The user then: "the bluetooth settings page for per-device also have toggle for enable/disable
+spatial audio, hence that has to work as passthrough." It is the framework's one switch, the same
+as on our pages, and the engine already passed everything through with it off; the pages said
+"Auto · Speakers" all the same. They say Pass-through now (`docs/design.md`, "Off is
+pass-through"). Seen on the phone's speaker with a 5.1 track: off, the plain bed plays with
+`mode=passthrough`; on, the spatial bed again. Then with the toggle on the loudspeaker's Bluetooth
+page (shown for a connected device only), same track: on, level 1 and the spatial bed in
+`speakers`; off, level 0 and the plain bed in `passthrough`, and our list and page say
+Pass-through. With the new Settings on an audioserver from before `type` was on the status's
+thread line, Auto is named by the device's type alone ("Auto · Headphones" for this loudspeaker):
+the two are flashed together.
+
+The phone was put back: the audioserver it ran before (the `KEEP=1` one), its own Settings, the
+loudspeaker's switch off, no settings.ini.
+
+To run a new Settings without a flash: the package manager keeps the resource ids it read at
+boot, so the id of `xml/network_security_config` has to be the flashed build's in the APK that is
+mounted (swapped in `resources.arsc`), or Settings crashes as it starts.
+
+Left:
+- A flash. Not tried on the phone: the pinch, Elevation typed in, light theme, wired headphones, a
+  device with more than two speakers, Settings' robotests through atest.
+- The EQ's page (the user left it out for now) and the adb commands (decided 2026-12-12).
 
 ## Start here (after the fifth session, 2026-12-14): what is left of the five items
 
@@ -158,8 +242,9 @@ again before trusting a line number).
   only when the user asks ("Repositories and git"); the earlier commits of both are not
   pushed.
 - In `/mnt/User_data/Graphene_Custom` (not a git repository) the fourth session changed
-  `scripts/tests/lsa-mixer/{run.sh,suite.sh,measure.py}`. `addons.conf` says
-  `ENABLE_LSA_MIXER=0`. The ROM tree (`grapheneos/`) holds the eighth build (audioserver
+  `scripts/tests/lsa-mixer/{run.sh,suite.sh,measure.py}`. `addons.conf` said
+  `ENABLE_LSA_MIXER=0` until 2026-12-15 (now 1, with the four other switches of this work:
+  the top of this file). The ROM tree (`grapheneos/`) holds the eighth build (audioserver
   `2452e5f8c93c…`): frameworks/av at `23e0a004e3`, the three lsa-mixer commits on top of the
   tree's own; the user's next ordinary build takes them out.
 - The phone (Pixel 7 Pro, adb `31041FDH3002NM`) runs its own audioserver (`c4fee7eaec0c`).

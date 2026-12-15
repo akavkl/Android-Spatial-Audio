@@ -1,5 +1,5 @@
 [workspace]
-members = ["lsa-af", "bench", "tables"]
+members = ["lsa-af", "bench", "tables", "app"]
 resolver = "3"
 
 [profile.release]

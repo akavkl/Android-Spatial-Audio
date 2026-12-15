@@ -1,0 +1,18 @@
+[package]
+name = "lsa-settings"
+version = "0.1.0"
+edition = "2024"
+description = "The Linux Spatial Audio app's logic behind Android Settings' Spatial Audio page"
+publish = false
+
+# No dependencies: the ROM's Soong compiles this crate with the tree's Rust (scripts/overlay/lsa_settings
+# in Graphene_Custom), and jni/lib.rs, its JNI functions, against the tree's jni crate.
+[lib]
+# The Linux files compiled in (src/lib.rs) bring their own unit tests, which the Linux repository
+# runs; what is this crate's is tested in tests/.
+test = false
+doctest = false
+
+[dev-dependencies]
+# The engine the messages go to and the status text comes from.
+lsa-af = { path = "../lsa-af" }

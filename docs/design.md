@@ -1016,3 +1016,53 @@ key; they set the control block at once, with no mailbox and no file):
 - Page faults inside the timed cycles (`getrusage(RUSAGE_THREAD)`, after `engine::map_code`, as
   the warm-up thread runs it at boot): none, minor or major, in every scenario above (A55, A78,
   X1; 48, 96 and 192 kHz).
+
+## The settings page (2026-12-15)
+
+The Linux app as Settings > Sound & vibration > Audio > Spatial Audio (the user: "port the linux
+spatial audio app as rust based with android's native Material You theme ... full fleged as linux
+with option for headphone, speaker and passthrough. For now, only leave out EQ"; asked and
+answered: Rust logic with Settings' own widgets, through JNI; the objects and their distances
+left out, because nothing on the phone plays into Master Objects but a decoder, whose positions
+have no size in metres and whose distances the engine does not use).
+
+- **The logic is `app/` (`lsa-settings`), without dependencies.** It compiles in the Linux
+  project's own `control/` files (`ini`, `lists`, `fmt`, `layouts`, the GUI's `model` and
+  `view3d`) and the core's `config`, `eq` and `positions`, through the links `src/linux_control`
+  and `src/linux_core`, and `lsa-af`'s `devices` through `src/engine`. Links and not paths with
+  `..`: Soong reaches `src` through a link of its own, its check compares the cleaned names of
+  the files rustc read with the module's list, and ninja would never find a cleaned `..` path.
+- **`jni/lib.rs`** is compiled by the ROM only (the tree's `jni` crate, 0.22). The ROM builds
+  Rust for the device with panic=abort: a misuse is an error that becomes a Java exception, and
+  `tests/page.rs` puts garbled input through everything the page calls.
+- **A page is a `Session`**: all devices (`[global]`) or a device's section, the Linux GUI's
+  model. The Linux window holds edits until Apply; here the page commits after every change, the
+  changed lines merged into the text as it is (`ini::apply_edits`). The warning about pairs that
+  no longer mirror is therefore against the standard directions, not the applied layout.
+- **The device's facts** come from the status text (`LSA_KEY_STATUS`), whose thread line has
+  `type` for it: what `mode = auto` means there, whatever mode is in force. A connected device no
+  thread plays into is taken as stereo.
+- **Traffic:** `LSA_KEY_GET` settings.ini, `LSA_KEY_PUT` in pieces of 64 KB (again on -EAGAIN),
+  `LSA_KEY_COMMIT`, through `Spatializer.setEffectParameter` and `getEffectParameter`.
+- **In Settings** (`com.android.settings.notification.spatialaudio`): `LsaEngine` makes every call
+  on a thread of its own, because the spatializer's queries share one lock in system_server with
+  the calls that write the settings; a page never shows what was read before its last change, and
+  an engine that does not answer is asked again every 2 s while a page is up. `LsaScopeViewModel`
+  keeps a page's session, its 3D view and an import over a rotation. `LsaChannel` is the protocol.
+- **The 3D view is pinned** above the list of the speakers' values (the user, 2026-12-15), in the
+  header `SettingsPreferenceFragment` has for that, at most 0.4 of the window high; its card clips
+  it, because a scene zoomed in is larger. A tap on a speaker selects it: the nearest to the eye
+  within 28 dp, as `scene.rs` takes it for a drag, and the list scrolls to its values.
+- **An imported SOFA file** goes to `sofa/<name>-<hash>.sofa` (the engine keeps a set by its
+  path), and is deleted when no section names it any more; so is the `.part` of an import that
+  failed or was left.
+- **A mode has no effect while spatial audio is off for the device** (the level is NONE: the
+  plain path), so a device's page has the framework's switch. The framework has one switch for
+  each Bluetooth device and hearing aid, one for all other headphones and one for all other
+  loudspeakers (`getCanonicalDeviceType`); the page says when a switch is shared.
+- **Off is pass-through** (the user, 2026-12-15: "the bluetooth settings page for per-device also
+  have toggle for enable/disable spatial audio, hence that has to work as passthrough"). That
+  toggle and the page's are the framework's one switch. With it off the level is NONE, every
+  source plays on the plain roles, and those are the device's configuration with
+  `mode = passthrough` (`engine::config_for`). The pages say so: the device's summary and
+  "Renders" are Pass-through, whatever mode is set, and the set mode stays for when it is on.

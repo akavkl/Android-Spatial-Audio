@@ -401,12 +401,14 @@ fn status(c: &ctx::Ctx, out: &mut [u8]) -> usize {
         let f = t.facts();
         let _ = writeln!(
             w,
-            "thread {}: {} Hz, {} frames, device {} ({}), mode {}, latency {}{}{}",
+            "thread {}: {} Hz, {} frames, device {} ({}), type {}, mode {}, latency {}{}{}",
             t.id,
             t.rate(),
             t.cap,
             f.device,
             layout::Names(f.positions),
+            // What `mode = auto` resolves to here, whatever the mode in force is.
+            if f.headphones { "headphones" } else { "speakers" },
             match t.params_mode() {
                 Some(lsa_core::config::Mode::Headphones) => "headphones",
                 Some(lsa_core::config::Mode::Speakers) => "speakers",

@@ -2,9 +2,9 @@
 
 [Linux Spatial Audio](https://github.com/akavkl/Linux-Spatial-Audio)'s renderer as Android's mixer. The renderer runs inside `audioserver` and takes over AudioFlinger's channel mixing on its mixer threads, so every mixed output is rendered for the device it plays into: headphones, speakers or pass-through, at the output's own rate.
 
-This repository holds the engine that sits between AudioFlinger and the renderer (`lsa-af`), its tests and a bench. The renderer itself (`lsa-core`) lives in the Linux repository and is used from there.
+This repository holds the engine that sits between AudioFlinger and the renderer (`lsa-af`), its tests and a bench, and the logic of the settings page (`app/`). The renderer itself (`lsa-core`) lives in the Linux repository and is used from there.
 
-**Status: the engine is built and tested, on a Linux host and on a phone over adb. It is not in a ROM yet.** The AudioFlinger patches, the settings app and the ROM packaging are not written, so nothing here changes a phone's sound today.
+**Status: the engine runs in the author's GrapheneOS build** (the addon patches live with that build, not here). The settings page is compiled in the ROM and has run on a phone from a bind mount; it is not in a flashed build yet.
 
 What the engine does:
 
@@ -21,6 +21,7 @@ What the engine does:
 There is one renderer. `lsa-core` (HRTF and SOFA handling, the designs, the convolution engine, the object encoder, the scene rotation) is a crate in the Linux repository's `core/`, and both the Linux plugin and this engine build it from there. Nothing of it is copied here.
 
 - `lsa-af/Cargo.toml` and `bench/Cargo.toml` name the crate by absolute path (`/mnt/User_data/Linux-Spatial-Audio/core`), and `pixi.toml` sets `LSA_REPO`. Change those three to where your checkout is.
+- `app/` compiles in files of the Linux repository's `core/` and `control/`: the links `app/src/linux_core` and `app/src/linux_control` lead there. Point them to your checkout too.
 - `lsa-af` uses the renderer's internal interfaces, so the two repositories move together. Each commit here names the Linux commit it was verified against; the first one is `19e1be8`.
 
 ## Requirements
@@ -40,6 +41,7 @@ pixi run cargo test --release -p lsa-af --test render -- --test-threads=1
 pixi run cargo test --release -p lsa-af --test switch -- --test-threads=1
 pixi run cargo test --release -p lsa-af --test objects -- --test-threads=1
 pixi run cargo test --release -p lsa-af --test warm_up
+pixi run cargo test -p lsa-settings
 ```
 
 - `no_alloc`: a counting allocator around 900 mix cycles with design swaps, device changes, poses, standby and the control calls: zero allocator calls.
@@ -47,6 +49,7 @@ pixi run cargo test --release -p lsa-af --test warm_up
 - `switch`: a source switched between spatial and plain mid-stream and back (by the level, its eligibility, the stereo toggle) plays on where it is until the other path's engine exists, crossfades in a straight line over 20 ms without a step, ends in the other rendering value for value, and allocates nothing; the level through the fade is measured (`-- --ignored --nocapture` prints it per octave).
 - `objects`: an object source (a decoder's objects as mono planes with their commits, read where they lie) is heard from where its commits put it on headphones, plays on a speaker, follows its gain, and allocates nothing in the mixer thread's calls.
 - `warm_up`: the HRTF set and the 48 kHz headphone filters are built into the caches before the first headphones play.
+- `lsa-settings` (`app/tests`): the settings page's changes through the engine's own mailbox, parser and status text; what a change leaves alone in settings.ini; imports; the 3D view; garbled input.
 - `lockfile`: this workspace locks the renderer's dependencies at the versions the renderer does.
 
 The `render`, `switch` and `objects` tests share one process-wide context each and take turns, hence `--test-threads=1`.
@@ -174,8 +177,7 @@ The C interface AudioFlinger would call is `lsa-af/include/lsa_af.h`: setup call
 
 ## Not done yet
 
-- The AudioFlinger, AudioMixer, audio policy and Spatializer patches that route tracks through the engine, packaged as GrapheneOS addons.
-- The settings app and the adb commands.
+- The settings page in a flashed build (`docs/design.md`, "The settings page"), its per-speaker EQ, and the adb commands.
 - Object-based audio in a flashed ROM. The path exists and has run on a phone from a bind-mounted build: OpenJOC's decoder gives a Dolby Atmos stream's objects and their positions, AudioFlinger hands them to the engine beside the track's buffer, and the engine renders them at their own places (`docs/design.md`, "Object-based audio, taken in as it is"). It plays on the mixer thread's 10 ms cycle (480 frames) with the thread's FastMixer. Its render goes through the 64-channel scene: on the phone's speaker the mixer thread spends 1970 thousand CPU cycles per 10 ms cycle on a clip's objects, against 346 to 400 thousand on the same clip as a 5.1 bed; a render straight into the device's feeds is not built. Against the phone's own spatializer on a Bluetooth headset, both mixing 10 ms cycles (audioserver and the audio HAL's process together, where the phone's own spatializer runs; thousands of CPU cycles per 10 ms of audio, the phone's own spatializing the decoder's 5.1 render of the clip): the objects 2355 against 3207 with head tracking off (0.73 times) and 3459 against 4845 with it on and the head turning (0.71 times); the clip's 5.1 as a bed 966 against 3155 (0.31 times) and 1811 against 4553 (0.40 times). On the speaker the phone's own has no spatial audio and folds the 5.1 to stereo for 770, where the engine spends 2379 on the objects and 701 on the 5.1 bed.
 - Anything that needs a running system: head-tracking latency, each output route, underruns under real load.
 
@@ -192,6 +194,7 @@ By design the engine renders AudioFlinger's mixer threads only; direct, offload,
 | `lsa-af/tests/` | `no_alloc`, `render`, `switch`, `warm_up`, `lockfile` |
 | `bench/` | `lsa-bench` |
 | `tables/` | `lsa-tables`: writes an HRTF set's tables on the build host as the renderer keeps them on disk, for a ROM image (so no boot builds them) |
+| `app/` | `lsa-settings`, the logic of Settings' Spatial Audio page: `src/session.rs` (a page's settings), `scene.rs` (the 3D view), `facts.rs` (the engine's status), `sofa.rs` (imported HRTF sets), `wire.rs` (the engine's messages), `jni/lib.rs` (the JNI functions) |
 | `docs/` | `design.md`, `handoff.md` |
 | `third_party/libmysofa-1.3.5/` | libmysofa's source for phone builds (its release tarball is not in git; its SHA-256 is in `third_party/libmysofa-1.3.5.sha256`) |
 | `pixi.toml`, `.cargo/config.toml` | the toolchain and the phone build's flags |

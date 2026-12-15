@@ -31,6 +31,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lsa-settings"
+version = "0.1.0"
+dependencies = [
+ "lsa-af",
+]
+
+[[package]]
 name = "lsa-tables"
 version = "0.1.0"
 dependencies = [
