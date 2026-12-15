@@ -5,6 +5,11 @@ edition = "2024"
 description = "Render timing and memory of lsa-af on the host and on the phone (run with taskset per CPU type)"
 publish = false
 
+[features]
+# Each stage's cost and the renderer's state per cycle in the object scenarios' trace
+# (`lsa_core::probe`: two system calls a mark, so the cycle's own time is higher with it).
+probe = ["lsa-af/probe", "lsa-core/probe"]
+
 [dependencies]
 lsa-af = { path = "../lsa-af" }
 lsa-core = { path = "/mnt/User_data/Linux-Spatial-Audio/core" }

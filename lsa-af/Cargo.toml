@@ -19,3 +19,6 @@ lsa-core = { path = "/mnt/User_data/Linux-Spatial-Audio/core", features = ["out-
 [features]
 # Counts allocator calls made while an audio-thread entry point runs (reported in the status).
 rt-audit = []
+# The core's measurement of a render call (`lsa_core::probe`), for the bench: a mark where the
+# port hands a role's inputs to its engine. Not for a build that plays audio.
+probe = ["lsa-core/probe"]

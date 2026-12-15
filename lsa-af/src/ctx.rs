@@ -57,6 +57,12 @@ struct Mailbox {
 pub const KEY_PUT: u32 = 0x4C53_4101;
 pub const KEY_DELETE: u32 = 0x4C53_4102;
 pub const KEY_COMMIT: u32 = 0x4C53_4103;
+/// The framework's own (system_server's SpatializerHelper, not the app):
+/// a device type's mode as it knows the device (u32 `audio_devices_t`, i32
+/// mode or -1 for none), and the stereo toggle (one byte, 0 or 1). They set
+/// the control block at once: no mailbox, no file.
+pub const KEY_DEVICE_MODE: u32 = 0x4C53_4110;
+pub const KEY_STEREO: u32 = 0x4C53_4111;
 /// `lsa_get_parameter`: the status text, and a kept file's bytes (value: its path).
 pub const KEY_STATUS: u32 = 0x4C53_4180;
 pub const KEY_GET: u32 = 0x4C53_4181;
@@ -149,20 +155,42 @@ fn seed_cache(default_sofa: &str, cache: &Path) {
 /// At boot (its own thread, below the audio and binder threads): the
 /// renderer's code and read-only data mapped (`engine::map_code`: the first
 /// render to run a precompiled variant would otherwise fault its pages in on
-/// a mixer thread), then the HRTF set the settings name and its bank at 48
-/// kHz (the headphones' per-position filters under a head that turns),
-/// into the memory and disk caches, so the first headphones play their
-/// final design at once rather than the stand-in. (The SH filters, for
-/// Ambisonics on headphones, are read when a track needs them.)
+/// a mixer thread. Measured on the phone, 2026-12-14: the executable ends up
+/// resident whole whether or not this maps it, by the kernel's read-ahead
+/// around each page a run touches, so what this costs is the read's time at
+/// boot, and what it holds is the code's size), then the HRTF set the
+/// settings name, into the memory and disk caches, so the first spatialized
+/// track plays its final design at once rather than the stand-in. Its bank
+/// at 48 kHz (the headphones' per-position filters under a head that turns:
+/// 2.8 MB) is read when head tracking is turned on (`warm_bank`), here only
+/// if it already is. (The SH filters, for Ambisonics on headphones, are read
+/// when a track needs them.)
 fn warm_up(ctx: &'static Ctx) {
     nice(10);
     lsa_core::engine::map_code();
-    let mut hrtf = lsa_core::config::Config::from_text("", &ctx.settings()).hrtf;
-    if hrtf == crate::engine::LINUX_DEFAULT_SOFA {
-        hrtf = ctx.default_sofa.clone();
+    let _ = lsa_core::hrtf::set_with_source(&ctx.hrtf());
+    if ctx.control.head_tracked() {
+        ctx.warm_bank();
     }
-    let _ = lsa_core::hrtf::set_with_source(&hrtf);
-    let _ = lsa_core::hrtf::bank_with_source(&hrtf, 48000);
+}
+
+impl Ctx {
+    /// The HRTF set the settings name.
+    fn hrtf(&self) -> String {
+        let hrtf = lsa_core::config::Config::from_text("", &self.settings()).hrtf;
+        if hrtf == crate::engine::LINUX_DEFAULT_SOFA { self.default_sofa.clone() } else { hrtf }
+    }
+
+    /// Head tracking was turned on: the set's bank at 48 kHz into the memory
+    /// and disk caches, on a thread of its own, so the headphones' design
+    /// that follows the head is not the stand-in while its tables are read.
+    /// Without a head tracker nothing ever asks for it.
+    pub fn warm_bank(&'static self) {
+        let _ = std::thread::Builder::new().name("lsa-warmup".into()).spawn(move || {
+            nice(10);
+            let _ = lsa_core::hrtf::bank_with_source(&self.hrtf(), 48000);
+        });
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -224,9 +252,36 @@ impl Ctx {
         self.wake();
     }
 
+    /// A message from the framework (`KEY_DEVICE_MODE`, `KEY_STEREO`): into
+    /// the control block at once. No allocation.
+    fn framework(&self, key: u32, value: &[u8]) -> i32 {
+        match (key, value) {
+            (KEY_DEVICE_MODE, &[d0, d1, d2, d3, m0, m1, m2, m3]) => {
+                let device = u32::from_le_bytes([d0, d1, d2, d3]);
+                let mode = match i32::from_le_bytes([m0, m1, m2, m3]) {
+                    -1 => None,
+                    m @ (crate::control::MODE_BINAURAL | crate::control::MODE_TRANSAURAL) => Some(m),
+                    _ => return E_INVALID,
+                };
+                self.control.set_framework_device_mode(device, mode);
+                self.wake();
+                OK
+            }
+            (KEY_STEREO, &[on @ (0 | 1)]) => {
+                self.control.set_stereo(on != 0);
+                OK
+            }
+            _ => E_INVALID,
+        }
+    }
+
     /// A message from the app (a binder thread): copied into the mailbox,
-    /// written by the manager. No allocation.
+    /// written by the manager. No allocation. The framework's own keys set
+    /// the control block instead.
     pub fn post(&self, key: u32, value: &[u8]) -> i32 {
+        if matches!(key, KEY_DEVICE_MODE | KEY_STEREO) {
+            return self.framework(key, value);
+        }
         if !matches!(key, KEY_PUT | KEY_DELETE | KEY_COMMIT) {
             return E_INVALID;
         }

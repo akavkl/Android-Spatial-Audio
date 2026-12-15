@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use lsa_af::control::{HT_RELATIVE_WORLD, LEVEL_MULTICHANNEL, MODE_BINAURAL, MODE_TRANSAURAL};
-use lsa_af::ctx::{KEY_COMMIT, KEY_PUT};
+use lsa_af::ctx::{KEY_COMMIT, KEY_DEVICE_MODE, KEY_PUT, KEY_STEREO};
 use lsa_af::engine::Role;
 use lsa_af::layout::{MONO, STEREO, acn_mask};
 use lsa_af::thread::{F_ELIGIBLE, ThreadShared};
@@ -130,6 +130,23 @@ fn the_mixer_thread_and_control_paths_never_allocate() {
         c.control.set_level(LEVEL_MULTICHANNEL);
         c.control.set_device_mode(SPEAKER, MODE_TRANSAURAL);
         c.control.set_pose([0.0; 6]);
+        lsa_af::lsa_set_display_orientation(1.5);
+        lsa_af::lsa_set_hinge_angle(2.25);
+        lsa_af::lsa_set_fold_state(1);
+        // The framework's own messages: the stereo toggle, and a device's mode as it knows it.
+        assert_eq!(c.post(KEY_STEREO, &[1]), 0);
+        assert!(c.control.stereo());
+        assert_eq!(c.post(KEY_STEREO, &[0]), 0);
+        assert_eq!(c.post(KEY_STEREO, &[2]), -22);
+        let mut mode = [0u8; 8];
+        mode[..4].copy_from_slice(&0x80u32.to_le_bytes());
+        mode[4..].copy_from_slice(&MODE_TRANSAURAL.to_le_bytes());
+        assert_eq!(c.post(KEY_DEVICE_MODE, &mode), 0);
+        assert_eq!(c.control.device_mode(0x80), Some(MODE_TRANSAURAL));
+        mode[4..].copy_from_slice(&(-1i32).to_le_bytes());
+        assert_eq!(c.post(KEY_DEVICE_MODE, &mode), 0);
+        assert_eq!(c.control.device_mode(0x80), None);
+        assert_eq!(c.post(KEY_DEVICE_MODE, &mode[..7]), -22);
         assert_eq!(c.post(KEY_PUT, &msg), 0);
         assert_eq!(unsafe { lsa_af::lsa_get_status(status.as_mut_ptr() as *mut std::ffi::c_char, status.len()) } > 0, true);
     });
@@ -139,4 +156,6 @@ fn the_mixer_thread_and_control_paths_never_allocate() {
     c.manage_once();
     let text = String::from_utf8_lossy(&status);
     assert!(text.contains("thread 1: 48000 Hz"), "{text}");
+    // The display's orientation, the hinge angle and the fold state, as the C ABI set them.
+    assert!(text.contains(" orientation 1.500 hinge 2.250 folded 1 "), "{text}");
 }

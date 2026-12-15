@@ -10,7 +10,9 @@ pub mod control;
 pub mod ctx;
 pub mod devices;
 pub mod engine;
+pub mod kernels;
 pub mod layout;
+pub mod objects;
 pub mod pose;
 pub mod thread;
 #[cfg(feature = "rt-audit")]
@@ -143,6 +145,44 @@ pub unsafe extern "C" fn lsa_source_flags(t: *mut LsaThread, source: i32, flags:
     })
 }
 
+/// An object source for the thread (`objects.rs`): a decoder's objects, taken
+/// in as they are. One a thread. 0, or -1 (the thread has one). Setup.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lsa_objects_attach(t: *mut LsaThread) -> i32 {
+    guard(-1, || match unsafe { t.as_ref() } {
+        Some(t) if t.objects_attach() => 0,
+        _ => -1,
+    })
+}
+
+/// The thread's object source is gone: no `lsa_objects_feed` follows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lsa_objects_detach(t: *mut LsaThread) {
+    guard((), || {
+        if let Some(t) = unsafe { t.as_ref() } {
+            t.objects_detach();
+        }
+    })
+}
+
+/// The mixer thread, per cycle, before `lsa_render`: the `n` pieces of the
+/// object source's units this cycle plays, in order (their frames add up to
+/// the cycle's), the source's gain, and `fade` (not 0: the objects take over
+/// from something that played in their place, and come in over 20 ms).
+/// Their planes and commits are read where they lie, during the cycle's
+/// `lsa_render`. Returns 1 when that render plays them, 0 when it does not
+/// (spatialization is off for the device, or the objects' engine is not
+/// there yet): the caller then plays what it has in their place.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lsa_objects_feed(t: *mut LsaThread, segments: *const objects::ObjectSegment, n: u32, gain: f32, fade: i32) -> i32 {
+    let _rt = rt_scope();
+    guard(0, || {
+        let Some(t) = (unsafe { t.as_ref() }) else { return 0 };
+        let segs = if segments.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(segments, n as usize) } };
+        i32::from(unsafe { t.objects_feed(segs, gain, fade != 0) })
+    })
+}
+
 /// Renders the cycle's sources, added into `out` (`frames` frames,
 /// `stride` floats each, the output's channels first).
 #[unsafe(no_mangle)]
@@ -213,7 +253,13 @@ pub extern "C" fn lsa_set_level(level: i32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn lsa_set_head_tracking_mode(mode: i32) {
-    with_ctx(|c| c.control.set_head_tracking_mode(mode));
+    with_ctx(|c| {
+        let before = c.control.head_tracked();
+        c.control.set_head_tracking_mode(mode);
+        if !before && c.control.head_tracked() {
+            c.warm_bank();
+        }
+    });
 }
 
 /// The head-to-stage pose: tx ty tz (m), rx ry rz (rotation vector, rad).
@@ -232,6 +278,20 @@ pub extern "C" fn lsa_set_display_orientation(radians: f32) {
     with_ctx(|c| c.control.set_display_orientation(radians));
 }
 
+/// A foldable's hinge angle (radians: 0 closed, pi flat open), as the
+/// Spatializer is told it. Kept and reported in the status; nothing that is
+/// rendered follows it.
+#[unsafe(no_mangle)]
+pub extern "C" fn lsa_set_hinge_angle(radians: f32) {
+    with_ctx(|c| c.control.set_hinge_angle(radians));
+}
+
+/// Whether a foldable is folded (0: not). Kept and reported, as the hinge angle.
+#[unsafe(no_mangle)]
+pub extern "C" fn lsa_set_fold_state(folded: i32) {
+    with_ctx(|c| c.control.set_fold_state(folded != 0));
+}
+
 /// The framework's spatialization mode for a device type (`LSA_MODE_*`).
 #[unsafe(no_mangle)]
 pub extern "C" fn lsa_set_device_mode(device_type: u32, mode: i32) {
@@ -246,8 +306,10 @@ pub extern "C" fn lsa_set_stereo(on: i32) {
     with_ctx(|c| c.control.set_stereo(on != 0));
 }
 
-/// A message from the LSA app (`LSA_KEY_PUT` / `DELETE` / `COMMIT`).
-/// 0, -EAGAIN (the previous one is still being written: send it again), or -EINVAL.
+/// A message from the LSA app (`LSA_KEY_PUT` / `DELETE` / `COMMIT`): 0,
+/// -EAGAIN (the previous one is still being written: send it again), or
+/// -EINVAL. Or one of the framework's own (`LSA_KEY_DEVICE_MODE`,
+/// `LSA_KEY_STEREO`), which set the control block at once: 0 or -EINVAL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lsa_set_parameter(key: u32, value: *const u8, len: usize) -> i32 {
     guard(ctx::E_INVALID, || {
@@ -323,10 +385,13 @@ fn status(c: &ctx::Ctx, out: &mut [u8]) -> usize {
     let ctl = &c.control;
     let _ = writeln!(
         w,
-        "lsa: level {} head tracking {} stereo {} generation {}",
+        "lsa: level {} head tracking {} stereo {} orientation {:.3} hinge {:.3} folded {} generation {}",
         ctl.level(),
         ctl.head_tracking_mode(),
         ctl.stereo() as u8,
+        ctl.display_orientation(),
+        ctl.hinge_angle(),
+        ctl.folded() as u8,
         ctl.generation()
     );
     #[cfg(feature = "rt-audit")]

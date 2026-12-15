@@ -8,7 +8,7 @@ use lsa_core::config::{Config, DeviceFacts, Mode};
 use lsa_core::engine::prefault;
 use lsa_core::objects;
 use lsa_core::positions::N_POS;
-use lsa_core::render::{Instance, Sink};
+use lsa_core::render::{HostCalls, Inputs, Instance, Sink};
 use lsa_core::worker::ConfigSource;
 
 use crate::ctx::Ctx;
@@ -38,9 +38,14 @@ pub enum Role {
     PlainBed = 2,
     /// Ambisonics that is not spatialized: Master Ambisonics in pass-through.
     PlainAcn = 3,
+    /// Objects (`objects.rs`: an object source's mono planes and commits):
+    /// Master Objects in the device's mode, its objects the source's.
+    Objects = 4,
 }
 
-pub const ROLES: [Role; 4] = [Role::SpatialBed, Role::SpatialAcn, Role::PlainBed, Role::PlainAcn];
+/// How many roles there are.
+pub const N_ROLES: usize = 5;
+pub const ROLES: [Role; N_ROLES] = [Role::SpatialBed, Role::SpatialAcn, Role::PlainBed, Role::PlainAcn, Role::Objects];
 
 impl Role {
     pub fn index(self) -> usize {
@@ -48,7 +53,7 @@ impl Role {
     }
 
     pub fn label(self) -> &'static str {
-        ["spatial bed", "spatial ambisonics", "plain bed", "plain ambisonics"][self as usize]
+        ["spatial bed", "spatial ambisonics", "plain bed", "plain ambisonics", "objects"][self as usize]
     }
 
     /// The sink this role renders with when the spatial roles' mode is `mode`.
@@ -57,6 +62,7 @@ impl Role {
             Role::SpatialBed | Role::PlainBed => Sink::Master,
             Role::SpatialAcn if mode == Mode::Headphones => Sink::Objects,
             Role::SpatialAcn | Role::PlainAcn => Sink::Decoder,
+            Role::Objects => Sink::Objects,
         }
     }
 }
@@ -85,6 +91,9 @@ pub fn config_for(ctx: &Ctx, facts: &DeviceFacts, settings: &str, role: Role) ->
         }
         // No object is fed: no distance effects, the shortest delay rings.
         Role::SpatialAcn if c.mode == Mode::Headphones => c.object_max_distance = 0.0,
+        // An object's place is a direction (the room a decoder's metadata
+        // describes has no size in metres): no distance effects either.
+        Role::Objects => c.object_max_distance = 0.0,
         _ => {}
     }
     c
@@ -129,6 +138,10 @@ pub struct Engine {
     pub frames: usize,
     pub n_in: usize,
     pub inst: Instance,
+    /// Its inputs' handle: the manager declares the inputs the attached
+    /// sources may write (`ThreadShared::manage`), whose history then holds
+    /// memory.
+    pub inputs: Inputs,
     /// N_POS x `frames`.
     pub out: Vec<f32>,
     /// Samples since one of its inputs last carried a source: after
@@ -136,6 +149,10 @@ pub struct Engine {
     pub idle: usize,
     /// The latency it reported last (samples).
     pub latency: u32,
+    /// The configuration serial its last `begin` was given, and the calls
+    /// it has been at rest for (`thread::REST_CALLS`).
+    pub begun: u32,
+    pub rest: u32,
 }
 
 // The instance is used by one thread at a time: made on the manager,
@@ -152,12 +169,21 @@ impl Engine {
     pub fn new(ctx: &'static Ctx, thread: &Arc<ThreadShared>, role: Role, mode: Mode, rate: u32, frames: usize) -> Option<Box<Engine>> {
         let sink = role.sink(mode);
         let source = Box::new(LsaSource { role, thread: Arc::downgrade(thread), ctx });
-        let n_obj = if sink == Sink::Objects { SCENE_OBJECTS } else { objects::MAX_OBJECTS };
-        let mut inst = Instance::with_objects(sink, rate, source, n_obj)?;
+        let n_obj = match (role, sink) {
+            (Role::Objects, _) => crate::objects::OBJECT_MAX,
+            (_, Sink::Objects) => SCENE_OBJECTS,
+            _ => objects::MAX_OBJECTS,
+        };
+        // A mixer thread's calls are `frames` samples at most; and the input
+        // history holds memory only for the inputs the thread's sources may
+        // write, once a design reads it (a plain bed's engine of gains alone
+        // holds none of its 4.6 MB, a 7.1.4 bed's 1.6 MB).
+        let mut inst = Instance::for_host(sink, rate, source, n_obj, HostCalls { max_call: frames, lazy_history: true })?;
+        let inputs = inst.inputs();
         let latency = inst.activate();
         let mut out = vec![0.0f32; N_POS * frames];
         prefault(&mut out);
-        Some(Box::new(Engine { role, sink, rate, frames, n_in: sink.n_in(), inst, out, idle: 0, latency }))
+        Some(Box::new(Engine { role, sink, rate, frames, n_in: sink.n_in(), inst, inputs, out, idle: 0, latency, begun: u32::MAX, rest: 0 }))
     }
 
     /// Whether it renders `role` for a thread with these parameters and

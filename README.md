@@ -37,15 +37,19 @@ The phone build targets the Cortex-A55 (`-C target-cpu=cortex-a55` in `.cargo/co
 ```sh
 pixi run cargo test -p lsa-af --lib --test no_alloc --test lockfile
 pixi run cargo test --release -p lsa-af --test render -- --test-threads=1
+pixi run cargo test --release -p lsa-af --test switch -- --test-threads=1
+pixi run cargo test --release -p lsa-af --test objects -- --test-threads=1
 pixi run cargo test --release -p lsa-af --test warm_up
 ```
 
 - `no_alloc`: a counting allocator around 900 mix cycles with design swaps, device changes, poses, standby and the control calls: zero allocator calls.
 - `render`: pass-through is exact; a spatialized bed renders value for value what Linux Spatial Audio's own sinks render; the headphones' LFE path; a turned head; every rate from 16 to 192 kHz with every layout.
+- `switch`: a source switched between spatial and plain mid-stream and back (by the level, its eligibility, the stereo toggle) plays on where it is until the other path's engine exists, crossfades in a straight line over 20 ms without a step, ends in the other rendering value for value, and allocates nothing; the level through the fade is measured (`-- --ignored --nocapture` prints it per octave).
+- `objects`: an object source (a decoder's objects as mono planes with their commits, read where they lie) is heard from where its commits put it on headphones, plays on a speaker, follows its gain, and allocates nothing in the mixer thread's calls.
 - `warm_up`: the HRTF set and the 48 kHz headphone filters are built into the caches before the first headphones play.
 - `lockfile`: this workspace locks the renderer's dependencies at the versions the renderer does.
 
-The `render` tests share one process-wide context and take turns, hence `--test-threads=1`.
+The `render`, `switch` and `objects` tests share one process-wide context each and take turns, hence `--test-threads=1`.
 
 ## On a phone, over adb
 
@@ -88,8 +92,11 @@ adb shell 'cd /data/local/tmp/lsa && taskset 1 ./lsa-bench --rate 192000 \
 | `plain-51` | a 5.1 bed and a stereo track, not spatialized |
 | `plain-20` | a stereo track alone, not spatialized (no engine) |
 | `plain-10` | a mono track alone, not spatialized (no engine) |
+| `kernels` | no thread: the mixer thread's own kernels alone, time per call |
 
-Options: `--rate`, `--frames` (default: 4 ms; a mixer thread's cycle is 20 ms), `--cycles`, `--sofa`, `--data` (settings and caches), `--still` (head tracking off), `--turned` (the head turned and at rest), `--fault-trace`. `taskset` picks the core; on a Pixel 7 Pro the masks `1`, `10` and `40` are a Cortex-A55, an A78 and an X1. On the host: `pixi run cargo run --release -p lsa-bench -- hp-714`.
+`obj-spk` and `obj-hp` render an object source (a decoder's objects, fed as AudioFlinger feeds them) through a program of 26 segments: silence, bed channels, 1 to 16 objects at rest and in motion. Each run prints the hash of its output (two builds that render the same samples print the same hash) and each segment's time, cycles and instructions per cycle (run it with `--frames 480`: the mixer thread's 10 ms cycle). Built with `--features probe` and run with `--trace FILE` it writes a row per cycle with each render stage's cost and the renderer's state, and `python3 bench/ssm.py FILE [--against OTHER]` fits a state-space model of the cost to it: what a live object, a moving object, a gain term, a forward transform and a filter pair cost, each segment's cost by stage, and the cycles the state does not explain. `--events A,B` counts two other PMU events per stage (cache or TLB refills). `matrix` times the gain kernels alone by how their inputs and outputs lie in memory. `docs/design.md` has the method and what it found.
+
+Options: `--rate`, `--frames` (default: 4 ms; a mixer thread that the engine mixes has a 10 ms cycle in the ROM addon, 480 frames at 48 kHz; stock's mixer threads mix 20 ms), `--cycles`, `--sofa`, `--data` (settings and caches), `--still` (head tracking off), `--turned` (the head turned and at rest), `--cold KB` (every timed cycle starts with cold caches, as a mix cycle in audioserver does: 512 empties a Cortex-A55's own two cache levels, 8192 the shared third as well), `--fault-trace`. `taskset` picks the core; on a Pixel 7 Pro the masks `1`, `10` and `40` are a Cortex-A55, an A78 and an X1. On the host: `pixi run cargo run --release -p lsa-bench -- hp-714`.
 
 The bench runs at ordinary priority. Measure with the phone idle: when it is busy, p99 and the largest cycle are several times the median.
 
@@ -107,31 +114,50 @@ Pixel 7 Pro, 4 ms mix cycles, one core, median / p99 as a share of the cycle:
 | | 192 kHz | 10.3 / 12.1 % | 2.6 / 3.2 % | 1.3 / 1.6 % |
 | plain 5.1 + stereo | 192 kHz | 1.0 / 1.5 % | | |
 
-With a mixer thread's usual 20 ms cycle, on the Cortex-A55 (median / p99):
+With 10 ms cycles, what a mixer thread that the engine mixes runs in the ROM addon (the Bluetooth output's thread, and since 2026-12-15 the speaker's and every other one whose HAL buffer allows it), on the Cortex-A55 (median / p99; measured 2026-12-15):
+
+| Scenario | 48 kHz (480 frames) | 192 kHz (1920 frames) |
+|---|---|---|
+| a stereo track alone, plain | 0.02 / 0.02 % | 0.1 / 0.1 % |
+| a mono track alone, plain | 0.02 / 0.02 % | 0.1 / 0.1 % |
+| plain 5.1 + stereo | 0.2 / 0.2 % | 0.6 / 0.9 % |
+| speaker 7.1.4 | 1.5 / 2.0 % | 8.2 / 9.5 % |
+| headphones 7.1.4, head not tracked | 1.6 / 2.1 % | 5.0 / 5.8 % |
+| headphones 7.1.4, head turned and at rest | 1.8 / 2.3 % | 9.8 / 11.8 % |
+| headphones 7.1.4, head moving | 5.4 / 6.3 % (mean 5.3 %) | 25.2 / 28.1 % (mean 24.4 %) |
+| headphones, 26 positions + order 7, head not tracked | 17.1 / 21.5 % | 65.3 / 66.8 % |
+| headphones, 26 positions + order 7, head moving | 31.5 / 36.8 % (mean 29.9 %) | 126.7 / 133.7 % (mean 125.3 %) |
+
+An object source on the speaker (a decoder's objects, `obj-spk`), 48 kHz, 480 frames, median per state: silence 0.7 %, 5 bed channels 8.8 %, 5 bed channels with 11 objects of which 7 move 11.6 to 12.8 %, 16 objects that all move 13.5 %; on the Cortex-A78 0.2, 1.9, 2.6 and 3.1 %.
+
+With 20 ms cycles (stock's mixer threads; the engine's threads ran them on the speaker until 2026-12-15), on the Cortex-A55 (median / p99):
 
 | Scenario | 48 kHz (960 frames) | 192 kHz (3840 frames) |
 |---|---|---|
 | a stereo track alone, plain | 0.02 / 0.02 % | 0.1 / 0.1 % |
-| a mono track alone, plain | 0.07 / 0.07 % | 0.3 / 0.4 % |
-| plain 5.1 + stereo | 0.2 / 0.4 % | 0.9 / 1.1 % |
-| speaker 7.1.4 | 1.7 / 2.4 % | 9.9 / 10.7 % |
-| headphones 7.1.4, head not tracked | 1.5 / 1.7 % | 9.8 / 11.9 % |
-| headphones 7.1.4, head moving | 1.8 / 6.0 % (mean 3.5 %) | 11.2 / 27.1 % (mean 17.1 %) |
-| headphones, 26 positions + order 7, head not tracked | 10.6 / 16.0 % | 71.4 / 73.2 % |
-| headphones, 26 positions + order 7, head moving | 15.4 / 30.6 % (mean 18.0 %) | 85.6 / 118.9 % (mean 99.0 %) |
+| a mono track alone, plain | 0.02 / 0.02 % | 0.3 / 0.4 % |
+| plain 5.1 + stereo | 0.2 / 0.2 % | 0.9 / 1.1 % |
+| speaker 7.1.4 | 1.2 / 1.5 % | 9.9 / 10.7 % |
+| headphones 7.1.4, head not tracked | 1.2 / 1.6 % | 9.8 / 11.9 % |
+| headphones 7.1.4, head moving | 1.6 / 5.8 % (mean 3.3 %) | 11.2 / 27.1 % (mean 17.1 %) |
+| headphones, 26 positions + order 7, head not tracked | 10.9 / 15.0 % | 71.4 / 73.2 % |
+| headphones, 26 positions + order 7, head moving | 13.1 / 22.9 % (mean 16.9 %) | 85.6 / 118.9 % (mean 99.0 %) |
 
 - A bed on headphones costs by its positions (a pair of filters each; with head tracking off, a pair for every two positions that mirror each other), and a cycle in which the head has turned costs more: the filters of the positions that play are made again and both sets render. A 26-position bed together with a 7th-order Ambisonics track, at 192 kHz, with the head moving, takes a whole Cortex-A55 on average and more in its worst cycles (in 4 ms cycles: more than one; it fits a Cortex-A78 three times over).
-- A 10 ms cycle at 48 kHz (480 frames, a Bluetooth headset's thread), a 7.1.4 bed on headphones, on the Cortex-A55: 186 us (1.9 %) with head tracking off, 202 us (2.0 %) with the head tracked, turned and at rest, 575 us (5.7 %) with the head moving.
-- The 20 ms table's headphone rows were measured on 2026-12-13 with the engine as it is now; the 4 ms table and the other rows are from before that day's changes, which do not reach them (blocks of 192 and 768 frames, the speaker, plain tracks).
-- Memory the bench process adds with its engines and caches: about 29 MB for headphones at 48 kHz (40 MB at 192 kHz), 26 MB for the speaker, 16 MB for plain tracks.
+- The same audio costs more in 10 ms cycles than in 20 ms ones: a block of 480 frames has a transform of 1024 points per input where a block of 960 has one of 1536, a cycle's fixed work comes twice, and a head that moves has turned in every cycle. What it buys is that a head pose, an object's move or a level is heard one 10 ms mix later.
+- The same cycles with cold caches (`--cold 8192`: every cache level emptied before each cycle, as after a long sleep; 4000 cycles): 230 us for the headphones with head tracking off, 226 us for the speaker, 6.5 us for a stereo or a mono track alone. With only the core's own two levels emptied (`--cold 512`) the headphones take 168 us.
+- The 20 ms table's 48 kHz column was measured on 2026-12-14 with the engine as it is now. The 192 kHz column and the 4 ms table are from 2026-12-13 and before: that day's and the next's changes reach them, and they were not run again (in 4 ms cycles at 48 kHz, 192 frames, on the A55 now: headphones 7.1.4 with the head moving 7.9 / 9.5 %, head tracking off 2.0 / 3.2 %, the speaker 2.3 / 3.5 %).
+- Memory the bench process adds with its engines and caches, at 48 kHz: about 20 MB for a 7.1.4 bed on headphones with head tracking off, 23 MB with it on or on the speaker, 11 MB for plain tracks, 39 MB for 26 positions with an order-7 scene. An engine's input history holds memory only for the inputs its tracks can write (a 7.1.4 bed: 1.6 MB of the 4.6 MB a Master's 35 positions would take; a plain bed of gains alone: none).
+- A mixer thread's filters end where they need to. An HRTF set's filters are as long as its worst direction needs (501 taps at 48 kHz for the default set; 597 for the speaker's crosstalk filters). For a thread's fixed cycle the engine measures the filters it actually built, each to the tap where less than -40 dB of its energy is left (the rule the set's own length follows), and cuts them when the cycle's block gets cheaper for it, keeping each filter's sum. The speaker's 20 ms cycle then runs on 1536 points instead of 2048 (321 us became 240) and its 10 ms cycle in one partition instead of two (197 us became 153); no octave of any position's path to a speaker moves by more than 0.21 dB, and the largest difference is -43.7 dB of a path's energy (a test in the core measures both for every path). The headphones' filters need 349 taps, which no shorter transform holds for a 10 ms or 20 ms cycle, so they are whole there.
 - No page faults inside the timed cycles.
-- The bench's steady load holds the core at its top clock (2.1 GHz for the A55); a mixer thread that wakes every 20 ms runs at lower clocks and with colder caches, so the same work takes longer there.
+- The HRTF set's bank for a tracked head (2.8 MB) is read when head tracking is turned on, not at boot. audioserver's executable with the engine is 12.9 MB and is resident whole (11 MB of code; 7.3 MB of it the output pass's precompiled variants for 0 to 12 and 35 outputs).
+- The bench's steady load holds the core at its top clock (2.1 GHz for the A55); a mixer thread that wakes every 10 or 20 ms runs at lower clocks and with colder caches, so the same work takes longer there.
 
 These numbers are the render call alone. AudioMixer's own work per track (resampling, format conversion, volume) comes on top once the engine runs inside AudioFlinger.
 
 ## How it works
 
-Per mix cycle, AudioMixer writes each track at the track's own channel mask into a slot the engine owns. `lsa_render` then sums the slots into planar buses (spatialized and plain, positions and Ambisonics), renders each bus with an instance of the renderer, and adds the result into the output buffer, ahead of the global effect chains.
+Per mix cycle, AudioMixer writes each track at the track's own channel mask into a slot the engine owns. `lsa_render` then turns the slots' frames into planar buses (spatialized and plain, positions and Ambisonics; where a renderer keeps its inputs' history, straight into that history), renders each bus with an instance of the renderer, and adds the result into the output buffer, ahead of the global effect chains.
 
 | What plays | Headphones | Speakers, pass-through |
 |---|---|---|
@@ -150,7 +176,7 @@ The C interface AudioFlinger would call is `lsa-af/include/lsa_af.h`: setup call
 
 - The AudioFlinger, AudioMixer, audio policy and Spatializer patches that route tracks through the engine, packaged as GrapheneOS addons.
 - The settings app and the adb commands.
-- The object-audio path (OpenJOC encoding objects into the scene).
+- Object-based audio in a flashed ROM. The path exists and has run on a phone from a bind-mounted build: OpenJOC's decoder gives a Dolby Atmos stream's objects and their positions, AudioFlinger hands them to the engine beside the track's buffer, and the engine renders them at their own places (`docs/design.md`, "Object-based audio, taken in as it is"). It plays on the mixer thread's 10 ms cycle (480 frames) with the thread's FastMixer. Its render goes through the 64-channel scene: on the phone's speaker the mixer thread spends 1970 thousand CPU cycles per 10 ms cycle on a clip's objects, against 346 to 400 thousand on the same clip as a 5.1 bed; a render straight into the device's feeds is not built. Against the phone's own spatializer on a Bluetooth headset, both mixing 10 ms cycles (audioserver and the audio HAL's process together, where the phone's own spatializer runs; thousands of CPU cycles per 10 ms of audio, the phone's own spatializing the decoder's 5.1 render of the clip): the objects 2355 against 3207 with head tracking off (0.73 times) and 3459 against 4845 with it on and the head turning (0.71 times); the clip's 5.1 as a bed 966 against 3155 (0.31 times) and 1811 against 4553 (0.40 times). On the speaker the phone's own has no spatial audio and folds the 5.1 to stereo for 770, where the engine spends 2379 on the objects and 701 on the 5.1 bed.
 - Anything that needs a running system: head-tracking latency, each output route, underruns under real load.
 
 By design the engine renders AudioFlinger's mixer threads only; direct, offload, MMAP and bit-perfect outputs stay untouched.
@@ -161,9 +187,9 @@ By design the engine renders AudioFlinger's mixer threads only; direct, offload,
 
 | Path | What |
 |---|---|
-| `lsa-af/src/` | the engine: `lib.rs` (C interface), `ctx.rs` (process-wide context, manager thread), `thread.rs` (one mixer thread), `engine.rs`, `control.rs`, `pose.rs`, `layout.rs`, `devices.rs`, `audit.rs` |
+| `lsa-af/src/` | the engine: `lib.rs` (C interface), `ctx.rs` (process-wide context, manager thread), `thread.rs` (one mixer thread), `kernels.rs` (its kernels: frames into rows and back), `engine.rs`, `control.rs`, `pose.rs`, `layout.rs`, `devices.rs`, `audit.rs` |
 | `lsa-af/include/lsa_af.h` | the C header |
-| `lsa-af/tests/` | `no_alloc`, `render`, `warm_up`, `lockfile` |
+| `lsa-af/tests/` | `no_alloc`, `render`, `switch`, `warm_up`, `lockfile` |
 | `bench/` | `lsa-bench` |
 | `tables/` | `lsa-tables`: writes an HRTF set's tables on the build host as the renderer keeps them on disk, for a ROM image (so no boot builds them) |
 | `docs/` | `design.md`, `handoff.md` |
