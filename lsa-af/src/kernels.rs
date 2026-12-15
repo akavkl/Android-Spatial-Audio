@@ -249,35 +249,6 @@ pub unsafe fn weave(rows: *const *const f32, ch: usize, n: usize, out: *mut f32,
     }
 }
 
-/// `weave` with a gain that moves in a straight line from `g0` (the first
-/// frame's) towards `g1` (which the frame after the last would have): a
-/// source whose volume the output takes, in the pass that writes the output
-/// (an object source's engine: its rows are that source's alone). A gain of
-/// exactly one throughout is `weave`. On aarch64 a stereo output in vectors
-/// of four frames, their gains stepped in a register; what is left, and any
-/// other shape, a frame at a time.
-///
-/// # Safety
-/// As `weave`.
-pub unsafe fn weave_gain(rows: *const *const f32, ch: usize, n: usize, out: *mut f32, stride: usize, g0: f32, g1: f32) {
-    if g0 == 1.0 && g1 == 1.0 {
-        return unsafe { weave(rows, ch, n, out, stride) };
-    }
-    let rows = unsafe { std::slice::from_raw_parts(rows, ch) };
-    let step = if n == 0 { 0.0 } else { (g1 - g0) / n as f32 };
-    #[cfg(target_arch = "aarch64")]
-    let frames = if ch == 2 && stride == 2 { unsafe { neon::weave_gain2(rows[0], rows[1], n, out, g0, step) } } else { 0 };
-    #[cfg(not(target_arch = "aarch64"))]
-    let frames = 0;
-    for t in frames..n {
-        let g = g0 + step * t as f32;
-        let o = unsafe { out.add(t * stride) };
-        for (c, &row) in rows.iter().enumerate() {
-            unsafe { *o.add(c) += g * *row.add(t) };
-        }
-    }
-}
-
 /// The largest magnitude among `len` samples. One that is not finite gives
 /// infinity or NaN (their bits lie above every finite magnitude's).
 ///
@@ -502,27 +473,6 @@ mod neon {
                 // (a product and a sum, not one fused step: the arithmetic of the plain loop)
                 o.0 = vaddq_f32(o.0, vmulq_f32(g0, v));
                 o.1 = vaddq_f32(o.1, vmulq_f32(g1, v));
-                vst2q_f32(out.add(2 * t), o);
-            }
-        }
-        whole
-    }
-
-    /// The whole fours of `n` stereo frames, each row times the gain of its
-    /// frame (`g0 + step * t`: a product and a sum, the arithmetic of the
-    /// plain loop); returns how many frames that was.
-    #[inline(always)]
-    pub unsafe fn weave_gain2(l: *const f32, r: *const f32, n: usize, out: *mut f32, g0: f32, step: f32) -> usize {
-        let whole = n / 4 * 4;
-        unsafe {
-            let lane = [0.0f32, 1.0, 2.0, 3.0];
-            let (vg0, vstep, lanes) = (vdupq_n_f32(g0), vdupq_n_f32(step), vld1q_f32(lane.as_ptr()));
-            for t in (0..whole).step_by(4) {
-                // g0 + step * (t + lane), as the plain loop computes it
-                let g = vaddq_f32(vg0, vmulq_f32(vstep, vaddq_f32(vdupq_n_f32(t as f32), lanes)));
-                let mut o = vld2q_f32(out.add(2 * t));
-                o.0 = vaddq_f32(o.0, vmulq_f32(g, vld1q_f32(l.add(t))));
-                o.1 = vaddq_f32(o.1, vmulq_f32(g, vld1q_f32(r.add(t))));
                 vst2q_f32(out.add(2 * t), o);
             }
         }
@@ -786,37 +736,5 @@ mod tests {
         assert!(!(unsafe { peak(y.as_ptr(), 3) } <= 1.0));
         let z = [0.25f32, f32::NAN, 0.5];
         assert!(!(unsafe { peak(z.as_ptr(), 3) } <= 1.0));
-    }
-    /// `weave_gain` is the plain loop, frame for frame, in every shape; and
-    /// a gain of one throughout is `weave`.
-    #[test]
-    fn weave_gain_is_the_plain_loop() {
-        let mut x = 0x9e37_79b9u32;
-        let mut noise = || {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            (x >> 8) as f32 / 8_388_608.0 - 1.0
-        };
-        for (ch, stride) in [(1usize, 1usize), (2, 2), (2, 3), (4, 4), (6, 8)] {
-            for n in [1usize, 3, 4, 63, 64, 480, 961] {
-                let rows: Vec<Vec<f32>> = (0..ch).map(|_| (0..n).map(|_| noise()).collect()).collect();
-                let ptrs: Vec<*const f32> = rows.iter().map(|r| r.as_ptr()).collect();
-                let base: Vec<f32> = (0..n * stride).map(|_| noise()).collect();
-                for (g0, g1) in [(0.0f32, 1.0f32), (0.75, 0.25), (0.5, 0.5), (1.0, 1.0)] {
-                    let mut got = base.clone();
-                    unsafe { weave_gain(ptrs.as_ptr(), ch, n, got.as_mut_ptr(), stride, g0, g1) };
-                    let mut want = base.clone();
-                    let step = (g1 - g0) / n as f32;
-                    for t in 0..n {
-                        for c in 0..ch {
-                            let g = if g0 == 1.0 && g1 == 1.0 { 1.0 } else { g0 + step * t as f32 };
-                            want[t * stride + c] += g * rows[c][t];
-                        }
-                    }
-                    assert_eq!(got, want, "{ch} channels, stride {stride}, {n} frames, gain {g0} to {g1}");
-                }
-            }
-        }
     }
 }

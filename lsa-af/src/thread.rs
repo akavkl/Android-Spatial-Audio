@@ -1091,11 +1091,14 @@ impl ThreadShared {
                 // The objects as they are: the cycle's pieces and commits go
                 // to the engine's encoder, which reads the planes where they
                 // lie (none: the engine plays out what it holds). The
-                // source's gain is taken as the rows are written into the output.
+                // source's gain goes to the engine, ahead of its limiter: as
+                // a slot's volume (AudioMixer's) comes ahead of the beds'.
                 if fed && let Some(o) = e.inst.objects_mut() {
                     unsafe { rt.obj.hand(o, ep as usize, n, p.rate as f32) };
                 }
                 unsafe { e.inst.set_scene_add(&[]) };
+                let (g0, g1) = rt.obj.gain_ramp(n, p.rate as f32);
+                e.inst.set_output_gain(g0, g1, n);
                 let ins = [b.silent.as_ptr(); 64];
                 lsa_core::probe::mark(lsa_core::probe::stage::HOST);
                 let (_, lat) = unsafe { e.inst.render(&ins[..e.n_in], &outs, n) };
@@ -1105,8 +1108,7 @@ impl ThreadShared {
                 for (r, &o) in rows.iter_mut().zip(&p.out_pos[..p.out_n]) {
                     *r = outs[o as usize];
                 }
-                let (g0, g1) = rt.obj.gain_ramp(n, p.rate as f32);
-                unsafe { kernels::weave_gain(rows.as_ptr(), p.out_n, n, out, stride, g0, g1) };
+                unsafe { kernels::weave(rows.as_ptr(), p.out_n, n, out, stride) };
                 continue;
             }
             // The inputs written this call (the engine reads no other).

@@ -552,10 +552,12 @@ port neither copies it nor passes over it a second time:
   scene's omnidirectional channel (-6 dB), and added there by the encoder as the tile is
   written. No turn changes that channel.
 - **The source's gain** (its track's volume; the fade over `GAIN_S`, 20 ms, when the objects take
-  over) is taken by the pass that writes the engine's rows into the output
-  (`kernels::weave_gain`: a stereo output in vectors of four frames on aarch64, their gains
-  stepped in a register; a gain of exactly one is `weave`). The engine's rows are the object
-  source's alone, so no pass of its own scales anything.
+  over) is the engine's output gain (`Instance::set_output_gain`), applied in its output pass
+  ahead of the limiter, where the beds have their headroom; `kernels::weave` then adds the
+  rows into the output. Until 2026-12-15 it was taken behind the limiter, as the rows were
+  written: the decoder's objects peak above full scale (its presentation gain, +17.5 dB), so
+  they were limited at every volume. The beds never were: AudioMixer applies a track's volume
+  before its slot. The objects take no headroom, so near full volume the limiter still acts.
 
 One object source a thread. Passes over an object's samples from the decoder's unit to the
 output: the encoder's (into the delay line), and the engine's own. No slot, no bus, no

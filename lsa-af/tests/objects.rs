@@ -9,6 +9,8 @@
 //! - a bed channel's commit names its speaker, and plays from where LSA has it;
 //! - the source's gain is the output's, and objects that take over come in
 //!   over `GAIN_S`;
+//! - that gain comes ahead of the limiter: objects above full scale, turned
+//!   down below it, are not limited;
 //! - without spatialization for the device, or before the objects' engine
 //!   is there, the feed says so and nothing of the objects plays;
 //! - the mixer thread's calls allocate nothing, and the units' planes are
@@ -249,11 +251,13 @@ fn a_bed_channel_a_gain_and_a_speaker() {
         0 => vec![ObjectCommit { frame: 0, object: 0, speaker: 5, reserved: 0, x: 0.0, y: 0.0, z: 0.0, gain: 1.0, ramp: 0 }, at(1, 0, 0.0, 0.0, -1.0, 0.0)],
         _ => vec![],
     };
-    let s = stream(10, &bed, [0.5, 0.5]);
+    // (a level the limiter leaves alone at full gain: it comes behind the gain)
+    let s = stream(10, &bed, [0.25, 0.25]);
     let t = setup(c, 43, WIRED_HEADPHONE, MODE_BINAURAL, FRAMES);
     let (full, _) = play(&t, &s, FRAMES, 1.0, false);
     let (l, r) = ears(&full, 3 * UNIT..9 * UNIT);
     assert!(db(r / l) > 6.0, "the side-right speaker: the right ear is {:.1} dB above the left", db(r / l));
+    assert!(full.iter().all(|v| v.abs() < 0.9), "the full gain stays below the limiter's threshold");
     t.objects_detach();
     t.release_all();
     // The same stream at half the gain: half the output, sample for sample.
@@ -281,6 +285,35 @@ fn a_bed_channel_a_gain_and_a_speaker() {
     assert_eq!(allocs, 0);
     t.objects_detach();
     t.release_all();
+}
+
+/// The source's gain comes ahead of the engine's limiter: objects that peak
+/// far above full scale (a decoder's, at its presentation level) and are
+/// turned down below it are the quiet ones scaled, sample for sample. With
+/// the gain behind the limiter they were limited at any volume (heard on the
+/// phone, 2026-12-15).
+#[test]
+fn a_loud_source_turned_down_is_not_limited() {
+    let _turn = serial();
+    let c = ctx();
+    const FRAMES: usize = 480;
+    const GAIN: f32 = 0.005;
+    let commits = |u: usize| match u {
+        0 => vec![at(0, 0, -1.0, 0.0, 0.0, 1.0), at(1, 0, 1.0, 0.0, 0.0, 1.0)],
+        _ => vec![],
+    };
+    let run = |id: u32, level: f32| {
+        let t = setup(c, id, WIRED_HEADPHONE, MODE_BINAURAL, FRAMES);
+        let (out, _) = play(&t, &stream(10, &commits, [level, level]), FRAMES, GAIN, false);
+        t.objects_detach();
+        t.release_all();
+        out
+    };
+    let (quiet, loud) = (run(48, 0.0625), run(49, 8.0));
+    let peak = loud.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak / GAIN > 2.0 && peak < 0.9, "above full scale before the gain ({}), below it after ({peak})", peak / GAIN);
+    let worst = quiet.iter().zip(&loud).map(|(a, b)| (a * 128.0 - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-4 * peak, "the loud source is the quiet one scaled: {worst} apart, peak {peak}");
 }
 
 /// Without spatialization for the device the feed says that the objects are

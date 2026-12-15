@@ -20,8 +20,9 @@
 //!   by its interpolator, so a commit is due that many frames after the
 //!   frame it names: the move meets the audio it came with;
 //! - the source's gain (its track's volume, and the fade when the objects
-//!   take over from what played in their place) is taken by the pass that
-//!   writes the engine's rows into the output (`kernels::weave_gain`).
+//!   take over from what played in their place) is the engine's output gain
+//!   (`Instance::set_output_gain`), ahead of its limiter: the limiter sees
+//!   the objects as loud as they are played.
 //!
 //! The mixer thread's calls allocate nothing: this is a few hundred bytes
 //! of the thread's own state.
@@ -291,7 +292,7 @@ impl ObjectFeed {
     }
 
     /// The gain at this cycle's first frame and the one its last frame
-    /// leads to (`kernels::weave_gain`), for a cycle of `n` frames: towards
+    /// leads to (`Instance::set_output_gain`), for a cycle of `n` frames: towards
     /// the gain asked for, a full step of one in `GAIN_S`.
     pub fn gain_ramp(&mut self, n: usize, rate: f32) -> (f32, f32) {
         let g0 = self.gain_now;

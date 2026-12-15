@@ -65,7 +65,8 @@ session" further down has what it did, item by item, with the figures. What is l
      most in the ROM's build of the library: `tests/objects.rs`).
    - **Take in (this repository; `docs/design.md`, "Object-based audio, taken in as it is"):**
      `lsa_objects_attach` / `lsa_objects_feed`, `Role::Objects` (the core's Master Objects),
-     `kernels::weave_gain`; the core's encoder reads the planes where they lie
+     the source's gain ahead of the engine's limiter (`Instance::set_output_gain`; behind it
+     until 2026-12-15); the core's encoder reads the planes where they lie
      (`Objects::set_pieces`, `schedule`). A commit with a value that is no number is not taken.
    - **Between the two (Graphene_Custom, `ENABLE_OPENJOC_SCENE`: three patches in
      `scripts/patches/rom/openjoc-scene/frameworks/av`, applied after LSA's; `addons.conf`'s
